@@ -1,0 +1,14 @@
+# Claude Code personal files
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Virtual environments
+.venv/
+venv/
+
+# Environment secrets
+.env
+
+# Python cache and bytecode
+__pycache__/
+*.py[cod]
