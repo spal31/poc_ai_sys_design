@@ -1,0 +1,51 @@
+# PostgreSQL 16 primary configuration (postgresql.conf values, managed by the platform-data team)
+postgres:
+  version: "16.4"
+  listen_addresses: "*"
+  port: 5432
+
+  connections:
+    max_connections: 100
+    superuser_reserved_connections: 3
+
+  memory:
+    shared_buffers: 1GB
+    effective_cache_size: 3GB
+    work_mem: 4MB
+    maintenance_work_mem: 256MB
+
+  timeouts:
+    statement_timeout: 0                       # disabled
+    lock_timeout: 0                            # disabled
+    idle_in_transaction_session_timeout: 0     # disabled
+    deadlock_timeout: 1s
+
+  wal:
+    wal_level: replica
+    max_wal_size: 2GB
+    checkpoint_timeout: 5min
+    synchronous_commit: "on"
+
+  logging:
+    log_min_duration_statement: 1000           # log statements slower than 1s
+    log_lock_waits: "on"
+    log_checkpoints: "on"
+
+  autovacuum:
+    enabled: true
+    autovacuum_max_workers: 3
+    autovacuum_vacuum_scale_factor: 0.2
+
+resources:
+  cpu_cores: 2
+  memory: 4Gi
+  storage:
+    size: 200Gi
+    class: gp3
+    provisioned_iops: 3000
+
+replication:
+  replicas:
+    - name: postgres-replica-0
+      mode: async
+      purpose: reporting

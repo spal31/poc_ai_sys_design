@@ -1,0 +1,18 @@
+global:
+  smtp_smarthost: 'smtp.office365.com:587'
+  smtp_from: '<SENDER_EMAIL>'
+  smtp_auth_username: '<SENDER_EMAIL>'
+  smtp_auth_password: '<SMTP_APP_PASSWORD>'
+  smtp_require_tls: true
+
+route:
+  receiver: outlook-email
+  group_wait: 10s
+  group_interval: 30s
+  repeat_interval: 1m
+
+receivers:
+  - name: outlook-email
+    email_configs:
+      - to: '<RECIPIENT_EMAIL>'
+        send_resolved: true

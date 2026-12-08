@@ -1,0 +1,132 @@
+# Service topology for the payments domain.
+# Consumed by RCA agents to reason about blast radius and dependency direction.
+# Edges point from caller (upstream) to callee (downstream).
+
+version: 1
+environment: production
+cluster: payments-prod-eu-west-1
+
+services:
+  payment-api:
+    description: Public HTTPS edge API for payment creation and status lookups.
+    type: http-gateway
+    tier: 1
+    owner: payments-edge
+    oncall: "#payments-edge-oncall"
+    language: go
+    replicas: 3
+    ports:
+      - { name: https, port: 8443, protocol: HTTPS }
+      - { name: metrics, port: 9102, protocol: HTTP }
+    upstream: []                     # called by external clients via the load balancer
+    downstream:
+      - service: payment-service
+        protocol: gRPC
+        port: 8081
+        timeout_ms: 5000
+        retries: 2
+        critical: true
+    slo:
+      availability_percent: 99.95
+      p95_latency_ms: 300
+      max_5xx_rate_percent: 0.5
+    key_metrics: [api_p95_latency_ms, http_5xx_rate_percent, api_requests_per_second]
+    config: null
+    runbooks: [high-api-latency, high-5xx-error-rate, retry-storm-cascading-failure]
+
+  payment-service:
+    description: Core payment orchestration (authorization, idempotency, customer profile lookups).
+    type: application
+    tier: 1
+    owner: payments-core
+    oncall: "#payments-core-oncall"
+    language: java
+    runtime: openjdk-21
+    replicas: 1
+    ports:
+      - { name: grpc, port: 8081, protocol: gRPC }
+      - { name: metrics, port: 9103, protocol: HTTP }
+    upstream:
+      - service: payment-api
+    downstream:
+      - service: postgres
+        protocol: TCP (PostgreSQL wire protocol)
+        port: 5432
+        client: HikariCP-style connection pool
+        critical: true
+        failure_mode: requests block for acquire_timeout_ms, then fail with ConnectionPoolExhausted
+      - service: redis
+        protocol: TCP (RESP)
+        port: 6379
+        client: lettuce
+        critical: false
+        failure_mode: >-
+          cache reads fall back to postgres; idempotency-key writes are mandatory and
+          fail the payment if they cannot be stored
+    key_metrics: [db_pool_utilization_percent, db_active_connections, db_pool_pending_requests]
+    config: configs/payment-service.yaml
+    runbooks: [db-connection-exhaustion, thread-pool-exhaustion, jvm-gc-pauses, memory-leak-oom-kill]
+
+  postgres:
+    description: Primary relational store for payments, customers and ledger entries.
+    type: database
+    engine: postgresql
+    version: "16.4"
+    tier: 1
+    owner: platform-data
+    oncall: "#platform-data-oncall"
+    replicas: 1                      # single primary, one async streaming replica for reporting
+    ports:
+      - { name: postgres, port: 5432, protocol: TCP }
+      - { name: exporter, port: 9187, protocol: HTTP }
+    upstream:
+      - service: payment-service
+    downstream: []
+    key_metrics: [db_cpu_utilization_percent]
+    config: configs/postgres.yaml
+    runbooks: [postgres-slow-queries, postgres-lock-contention, postgres-replication-lag, disk-io-saturation]
+
+  redis:
+    description: Cache for customer profiles and sessions; store for payment idempotency keys.
+    type: cache
+    engine: redis
+    version: "7.2.4"
+    tier: 2
+    owner: platform-data
+    oncall: "#platform-data-oncall"
+    replicas: 1
+    ports:
+      - { name: redis, port: 6379, protocol: TCP }
+      - { name: exporter, port: 9121, protocol: HTTP }
+    upstream:
+      - service: payment-service
+    downstream: []
+    key_metrics:
+      - redis_memory_used_mb
+      - redis_memory_utilization_percent
+      - redis_cache_hit_ratio_percent
+      - redis_evicted_keys_total
+      - redis_latency_ms
+    config: configs/redis.yaml
+    runbooks: [redis-memory-exhaustion, redis-cache-stampede]
+
+critical_paths:
+  - name: create-payment
+    description: POST /v1/payments
+    hops: [payment-api, payment-service, redis, postgres]
+    notes: >-
+      payment-service writes an idempotency key to redis before touching postgres.
+      Failure of either hop fails the request.
+  - name: get-payment-status
+    description: GET /v1/payments/{id}
+    hops: [payment-api, payment-service, postgres]
+  - name: customer-profile-lookup
+    description: Internal lookup during authorization (cache-aside)
+    hops: [payment-service, redis, postgres]
+    notes: A cache miss adds one postgres read per request.
+
+telemetry:
+  metrics_backend: prometheus
+  scrape_interval_seconds: 15
+  logs_backend: elasticsearch
+  log_index_pattern: "logs-payments-*"

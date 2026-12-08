@@ -1,0 +1,8 @@
+deepagents>=0.0.6
+langchain-openai>=0.1.0
+pydantic>=2.0
+kafka-python>=2.0.2
+langgraph>=0.1.0
+langfuse>=2.0.0
+langchain-core>=0.2.0
+redis>=5.0.0

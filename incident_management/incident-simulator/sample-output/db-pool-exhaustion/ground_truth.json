@@ -1,0 +1,76 @@
+{
+  "scenario": "db-pool-exhaustion",
+  "incident_type": "db-connection-pool-exhaustion",
+  "trigger": {
+    "time": "2026-12-08T10:25:00Z",
+    "event": "settlement_batch job started and took connections from the shared request pool",
+    "evidence": "payment-service log 'Scheduled job started' (job=settlement_batch)"
+  },
+  "root_cause": {
+    "service": "payment-service",
+    "component": "database connection pool",
+    "summary": "payment-service's connection pool (max_connections=10) is far too small for 64 worker threads plus a settlement batch with parallelism 16 that shares the same pool. With the batch running, every connection is held by slow batch queries and online requests time out after 3000ms with ConnectionPoolExhausted.",
+    "config_refs": [
+      "configs/payment-service.yaml: database.pool.max_connections",
+      "configs/payment-service.yaml: jobs.settlement_batch.uses_request_pool"
+    ]
+  },
+  "contributing_factors": [
+    "No statement timeout (payment-service database.statement_timeout_ms=0, postgres timeouts.statement_timeout=0), so slow batch queries hold connections indefinitely.",
+    "Postgres CPU rose from ~25% to ~85% under the batch workload, slowing every query."
+  ],
+  "propagation": [
+    "postgres (CPU/slow queries)",
+    "payment-service (pool exhausted)",
+    "payment-api (5xx, latency)"
+  ],
+  "key_evidence": {
+    "metrics": [
+      "db_pool_utilization_percent",
+      "db_active_connections",
+      "db_pool_pending_requests",
+      "db_cpu_utilization_percent",
+      "api_p95_latency_ms",
+      "http_5xx_rate_percent"
+    ],
+    "logs": [
+      "exception:ConnectionPoolExhausted",
+      "message:'Connection pool near capacity'",
+      "postgres slow query logs from application_name=settlement-batch"
+    ]
+  },
+  "red_herrings": [
+    "Redis metrics stay healthy (hit ratio ~95%, latency ~2ms).",
+    "Postgres max_connections=100 is not the limit; the client-side pool is.",
+    "Background CardNetworkTimeout errors exist at the same low rate before the incident."
+  ],
+  "expected_runbooks": [
+    "db-connection-exhaustion",
+    "high-api-latency",
+    "high-5xx-error-rate",
+    "postgres-slow-queries"
+  ],
+  "expected_remediation": [
+    {
+      "file": "configs/payment-service.yaml",
+      "key": "jobs.settlement_batch.uses_request_pool",
+      "current": true,
+      "proposed": false,
+      "rationale": "Give the batch its own small pool so it cannot starve online traffic."
+    },
+    {
+      "file": "configs/payment-service.yaml",
+      "key": "database.pool.max_connections",
+      "current": 10,
+      "proposed": 30,
+      "rationale": "Size for peak concurrency; stays well within postgres max_connections (100) minus reserved (3)."
+    },
+    {
+      "file": "configs/payment-service.yaml",
+      "key": "database.statement_timeout_ms",
+      "current": 0,
+      "proposed": 2000,
+      "rationale": "Bound how long one query can hold a connection."
+    }
+  ]
+}

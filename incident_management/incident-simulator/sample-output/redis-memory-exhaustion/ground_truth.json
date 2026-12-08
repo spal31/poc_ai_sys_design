@@ -1,0 +1,76 @@
+{
+  "scenario": "redis-memory-exhaustion",
+  "incident_type": "redis-memory-exhaustion",
+  "trigger": {
+    "time": "2026-12-08T11:20:00Z",
+    "event": "customer profile cache warm-up started writing profiles with no TTL",
+    "evidence": "payment-service log 'Customer profile cache warm-up started' (ttl_seconds=0)"
+  },
+  "root_cause": {
+    "service": "redis",
+    "component": "memory / eviction policy",
+    "summary": "Redis hit maxmemory (512mb). Customer profiles are cached with ttl_seconds=0, and maxmemory-policy=volatile-lru can only evict keys that have a TTL. Sessions and idempotency keys were evicted instead (hit ratio fell, evictions rose), and once nothing evictable was left every write failed with 'OOM command not allowed'.",
+    "config_refs": [
+      "configs/payment-service.yaml: cache.keyspaces.customer_profile.ttl_seconds",
+      "configs/redis.yaml: redis.memory.maxmemory",
+      "configs/redis.yaml: redis.memory.maxmemory-policy"
+    ]
+  },
+  "contributing_factors": [
+    "The daily warm-up job (cache.keyspaces.customer_profile.prewarm) bulk-loads profiles with no memory budget.",
+    "maxmemory is set well below the container memory limit (2Gi).",
+    "Idempotency keys share the cache instance, so a cache problem becomes a payment failure."
+  ],
+  "propagation": [
+    "redis (memory full, evictions, latency)",
+    "payment-service (cache misses, write failures)",
+    "postgres (extra reads)",
+    "payment-api (latency, some 5xx)"
+  ],
+  "key_evidence": {
+    "metrics": [
+      "redis_memory_utilization_percent",
+      "redis_evicted_keys_total",
+      "redis_cache_hit_ratio_percent",
+      "redis_latency_ms",
+      "api_p95_latency_ms"
+    ],
+    "logs": [
+      "error:'OOM command not allowed'",
+      "message:'Redis cache write failed'",
+      "message:'Idempotency key write failed'"
+    ]
+  },
+  "red_herrings": [
+    "DB pool utilization and postgres CPU rise moderately, as a consequence of cache misses.",
+    "Background CardNetworkTimeout errors exist at the same low rate before the incident."
+  ],
+  "expected_runbooks": [
+    "redis-memory-exhaustion",
+    "high-api-latency",
+    "redis-cache-stampede"
+  ],
+  "expected_remediation": [
+    {
+      "file": "configs/payment-service.yaml",
+      "key": "cache.keyspaces.customer_profile.ttl_seconds",
+      "current": 0,
+      "proposed": 3600,
+      "rationale": "Make profiles evictable under volatile-lru and bound the cache size."
+    },
+    {
+      "file": "configs/redis.yaml",
+      "key": "redis.memory.maxmemory",
+      "current": "512mb",
+      "proposed": "1gb",
+      "rationale": "Use more of the 2Gi container limit while leaving room for fork and fragmentation."
+    },
+    {
+      "file": "configs/redis.yaml",
+      "key": "redis.memory.maxmemory-policy",
+      "current": "volatile-lru",
+      "proposed": "volatile-lru",
+      "rationale": "Keep volatile-lru once profiles have a TTL. allkeys-lru would also evict idempotency keys, which must not be lost; move those to a separate noeviction instance."
+    }
+  ]
+}

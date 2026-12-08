@@ -1,0 +1,14 @@
+route:
+  receiver: default
+  group_by: [alertname]
+  group_wait: 5s
+  group_interval: 30s
+  repeat_interval: 1h
+
+receivers:
+  # No notifier yet: alerts are visible at http://localhost:9093 and via /api/v2/alerts.
+  # To forward them (e.g. to incident-ingestion), add:
+  #   webhook_configs:
+  #     - url: http://host.docker.internal:8080/alerts
+  #       send_resolved: true
+  - name: default

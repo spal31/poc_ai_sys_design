@@ -1,0 +1,52 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Status
+
+Only `incident-simulator/` is implemented. `incident-ingestion/`, `incident-agents/` and `eval/` contain only a CLAUDE.md so far. Update this file as code lands; don't leave the TODOs below stale.
+
+## Repository context
+
+This directory lives inside the `poc_ai_sys_design` monorepo (git root is the parent directory). Sibling projects are independent POCs and are useful as references for conventions:
+
+- `../transaction_fraud_detection/` — event-driven fraud pipeline: Kafka, Redis, Kafka Connect → Elasticsearch/Kibana, a rule-based fraud service, and an LLM fraud service (LangGraph / deepagents / langchain-openai, Langfuse tracing). See its README for the full run sequence.
+- `../observability_usecase/` — FastAPI app instrumented with OpenTelemetry, exporting to an OTel Collector → Prometheus / Tempo, with Alertmanager rules.
+
+Conventions those projects share, which this project should follow unless there's a reason not to:
+
+- Python 3.14 (see `../transaction_fraud_detection/.python-version`); one `requirements.txt` per service.
+- Infrastructure runs via `docker compose up -d`; Python services run on the host.
+- Config is read from env vars with local defaults in one module (pattern: `../transaction_fraud_detection/services/shared/config.py`). Secrets go in `.env`, which is gitignored.
+- Services are launched from the services root with `PYTHONPATH=.` so they can import a `shared/` package.
+- On Windows Git Bash, paths inside containers need a leading `//` (e.g. `docker compose exec kafka //opt/kafka/bin/...`) to avoid MSYS path conversion.
+
+## Components
+
+Each folder has its own CLAUDE.md with component-specific guidance:
+
+- `incident-ingestion/` — takes in incident signals and normalizes them
+- `incident-agents/` — LLM agents for triage and analysis
+- `incident-simulator/` — deterministic metrics and log generator, plus the system context (topology, configs with deliberate misconfigurations, runbooks) that agents reason over. Implemented.
+- `eval/` — evaluation of agent output quality
+- `tests/` — reserved for cross-component tests. Component tests live in `<component>/tests/`.
+
+## Commands
+
+- Infrastructure: `docker compose up -d` from this folder starts Prometheus (:9090), Alertmanager (:9093), Elasticsearch (:9200) and Kibana (:5601). Configs are in `infra/`. Prometheus scrapes the simulator's live mode at `host.docker.internal:9100`, and `infra/prometheus/alert_rules.yml` has one alert per scenario.
+- incident-simulator: see [incident-simulator/CLAUDE.md](incident-simulator/CLAUDE.md) (`python -m simulator --scenario all` for batch, `python -m simulator --live --scenario all` for live, `python -m unittest -v`, run from that folder).
+- Other components: TODO.
+
+## Architecture
+
+Intended flow: `incident-simulator` produces telemetry (`metrics.prom` / `metrics.json` / `logs.ndjson`) plus context (`topology/`, `configs/`, `runbooks/`) → `incident-ingestion` loads and normalizes it → `incident-agents` do RCA and propose config/runbook remediations → `eval` scores agent output against the simulator's `ground_truth.json`. Only the first step exists today, in two forms: batch files, or live mode streaming into Prometheus/Elasticsearch, where Alertmanager raises `DbConnectionPoolExhausted` / `RedisMemoryExhausted`. Alertmanager has no receiver yet; ingestion would add a webhook in `infra/alertmanager/alertmanager.yml`. See [docs/architecture.md](docs/architecture.md) (still a TODO).
+
+`ground_truth.json` is an answer key. It must never be fed to agents. Only eval may read it.
+
+## Claude Code project config
+
+- `.claude/rules/` — topic-specific rules (e.g. `testing.md`).
+- `.claude/skills/add-endpoint/` — procedure for adding an API endpoint.
+- `.claude/agents/code-reviewer.md` — review subagent.
+- `.mcp.json` — project MCP servers (no secrets; use env-var references).
+- Personal, uncommitted overrides go in `CLAUDE.local.md` and `.claude/settings.local.json`.

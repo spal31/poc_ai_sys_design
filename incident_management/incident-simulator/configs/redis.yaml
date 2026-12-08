@@ -1,0 +1,29 @@
+# Redis 7.2 configuration (redis.conf values)
+redis:
+  version: "7.2.4"
+  bind: 0.0.0.0
+  port: 6379
+
+  memory:
+    maxmemory: 512mb
+    maxmemory-policy: volatile-lru     # only keys WITH a TTL are eligible for eviction
+    maxmemory-samples: 5
+    lazyfree-lazy-eviction: "no"
+
+  clients:
+    maxclients: 10000
+    timeout: 0
+    tcp-keepalive: 300
+
+  persistence:
+    appendonly: "no"
+    save: "900 1 300 10"
+
+  latency:
+    latency-monitor-threshold: 0       # latency monitor disabled
+    slowlog-log-slower-than: 10000     # microseconds
+    slowlog-max-len: 128
+
+resources:
+  cpu_cores: 1
+  memory_limit: 2Gi                    # container limit; maxmemory uses only part of it
