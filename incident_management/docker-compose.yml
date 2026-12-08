@@ -1,0 +1,44 @@
+# Observability stack for the incident simulator's live mode.
+#   docker compose up -d
+# Then, from incident-simulator/:  python -m simulator --live --scenario all
+#
+#   Prometheus    http://localhost:9090   scrapes the simulator at host.docker.internal:9100
+#   Alertmanager  http://localhost:9093
+#   Elasticsearch http://localhost:9200   logs in logs-payments-live
+#   Kibana        http://localhost:5601
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infra/prometheus:/etc/prometheus:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # needed on Linux; built in on Docker Desktop
+    depends_on:
+      - alertmanager
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    ports:
+      - "9093:9093"
+    volumes:
+      - ./infra/alertmanager:/etc/alertmanager:ro
+
+  elasticsearch:
+    image: elasticsearch:8.19.4
+    ports:
+      - "9200:9200"
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+
+  kibana:
+    image: kibana:8.19.4
+    ports:
+      - "5601:5601"
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    depends_on:
+      - elasticsearch

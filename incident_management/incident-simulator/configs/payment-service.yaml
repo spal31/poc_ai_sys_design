@@ -1,0 +1,73 @@
+# payment-service runtime configuration (rendered from Helm values, release 2.14.3)
+service:
+  name: payment-service
+  version: 2.14.3
+  replicas: 1
+
+server:
+  grpc_port: 8081
+  metrics_port: 9103
+  worker_threads: 64               # concurrent request handlers
+  max_concurrent_requests: 200
+  request_timeout_ms: 5000
+
+jvm:
+  heap_max: 2g
+  heap_min: 2g
+  gc: G1GC
+  max_gc_pause_ms: 200
+
+database:
+  host: postgres.payments.svc.cluster.local
+  port: 5432
+  name: payments
+  user: payment_svc
+  password: ${PAYMENT_DB_PASSWORD}
+  pool:
+    max_connections: 10            # per replica
+    min_idle: 2
+    acquire_timeout_ms: 3000       # wait time before ConnectionPoolExhausted is thrown
+    idle_timeout_ms: 600000
+    max_lifetime_ms: 1800000
+    leak_detection_threshold_ms: 0 # disabled
+  statement_timeout_ms: 0          # 0 = no client-side statement timeout
+
+cache:
+  redis:
+    host: redis.payments.svc.cluster.local
+    port: 6379
+    database: 0
+    pool:
+      max_connections: 50
+    command_timeout_ms: 250
+  write_failure_policy: log_and_continue   # cache-aside writes never fail the request
+  keyspaces:
+    customer_profile:
+      key_prefix: "customer:profile:"
+      ttl_seconds: 0               # 0 = no expiry
+      prewarm:
+        enabled: true
+        schedule: "20 11 * * *"    # daily warm-up of active customer profiles
+        batch_size: 5000
+    session:
+      key_prefix: "session:"
+      ttl_seconds: 1800
+    idempotency:
+      key_prefix: "idempotency:"
+      ttl_seconds: 86400
+      required: true               # payment fails if the key cannot be written
+
+jobs:
+  settlement_batch:
+    enabled: true
+    schedule: "25 10 * * *"        # daily merchant settlement run
+    parallelism: 16
+    uses_request_pool: true        # shares database.pool with online traffic
+
+resilience:
+  postgres:
+    retries: 0
+  redis:
+    retries: 1
+    circuit_breaker:
+      enabled: false

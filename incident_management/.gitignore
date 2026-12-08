@@ -12,3 +12,6 @@ venv/
 # Python cache and bytecode
 __pycache__/
 *.py[cod]
+
+# Simulator output (sample-output/ is committed; output/ is scratch)
+incident-simulator/output/

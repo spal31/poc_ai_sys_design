@@ -1,0 +1,170 @@
+{
+  "scenario": "db-pool-exhaustion",
+  "title": "Database connection pool exhaustion",
+  "alert": "payment-api p95 latency and 5xx rate above SLO",
+  "seed": 42,
+  "timeline": {
+    "start": "2026-12-08T10:00:00Z",
+    "ramp_start": "2026-12-08T10:25:00Z",
+    "incident_start": "2026-12-08T10:30:00Z",
+    "end": "2026-12-08T11:00:00Z",
+    "step_seconds": 15,
+    "phases": {
+      "baseline": [
+        "2026-12-08T10:00:00Z",
+        "2026-12-08T10:25:00Z"
+      ],
+      "ramp": [
+        "2026-12-08T10:25:00Z",
+        "2026-12-08T10:30:00Z"
+      ],
+      "incident": [
+        "2026-12-08T10:30:00Z",
+        "2026-12-08T11:00:00Z"
+      ]
+    }
+  },
+  "files": {
+    "metrics_openmetrics": "metrics.prom",
+    "metrics_json": "metrics.json",
+    "logs": "logs.ndjson",
+    "ground_truth": "ground_truth.json"
+  },
+  "metrics": [
+    {
+      "name": "api_p95_latency_ms",
+      "type": "gauge",
+      "labels": {
+        "service": "payment-api",
+        "instance": "payment-api:9102",
+        "job": "payment-api"
+      },
+      "help": "p95 request latency at the API edge in milliseconds"
+    },
+    {
+      "name": "api_requests_per_second",
+      "type": "gauge",
+      "labels": {
+        "service": "payment-api",
+        "instance": "payment-api:9102",
+        "job": "payment-api"
+      },
+      "help": "Requests per second served by the API edge"
+    },
+    {
+      "name": "http_5xx_rate_percent",
+      "type": "gauge",
+      "labels": {
+        "service": "payment-api",
+        "instance": "payment-api:9102",
+        "job": "payment-api"
+      },
+      "help": "Share of API responses with a 5xx status, in percent"
+    },
+    {
+      "name": "db_active_connections",
+      "type": "gauge",
+      "labels": {
+        "service": "payment-service",
+        "instance": "payment-service:9103",
+        "job": "payment-service"
+      },
+      "help": "Database connections currently checked out of the pool"
+    },
+    {
+      "name": "db_pool_utilization_percent",
+      "type": "gauge",
+      "labels": {
+        "service": "payment-service",
+        "instance": "payment-service:9103",
+        "job": "payment-service"
+      },
+      "help": "Checked-out connections as a percent of pool size"
+    },
+    {
+      "name": "db_pool_pending_requests",
+      "type": "gauge",
+      "labels": {
+        "service": "payment-service",
+        "instance": "payment-service:9103",
+        "job": "payment-service"
+      },
+      "help": "Threads waiting to acquire a database connection"
+    },
+    {
+      "name": "db_cpu_utilization_percent",
+      "type": "gauge",
+      "labels": {
+        "service": "postgres",
+        "instance": "postgres:9187",
+        "job": "postgres-exporter"
+      },
+      "help": "PostgreSQL host CPU utilization in percent"
+    },
+    {
+      "name": "redis_memory_used_mb",
+      "type": "gauge",
+      "labels": {
+        "service": "redis",
+        "instance": "redis:9121",
+        "job": "redis-exporter"
+      },
+      "help": "Memory used by Redis in megabytes"
+    },
+    {
+      "name": "redis_memory_utilization_percent",
+      "type": "gauge",
+      "labels": {
+        "service": "redis",
+        "instance": "redis:9121",
+        "job": "redis-exporter"
+      },
+      "help": "Redis used memory as a percent of maxmemory"
+    },
+    {
+      "name": "redis_cache_hit_ratio_percent",
+      "type": "gauge",
+      "labels": {
+        "service": "redis",
+        "instance": "redis:9121",
+        "job": "redis-exporter"
+      },
+      "help": "Keyspace hits / (hits + misses) in percent"
+    },
+    {
+      "name": "redis_evicted_keys_total",
+      "type": "counter",
+      "labels": {
+        "service": "redis",
+        "instance": "redis:9121",
+        "job": "redis-exporter"
+      },
+      "help": "Keys evicted because of the maxmemory limit"
+    },
+    {
+      "name": "redis_latency_ms",
+      "type": "gauge",
+      "labels": {
+        "service": "redis",
+        "instance": "redis:9121",
+        "job": "redis-exporter"
+      },
+      "help": "Average Redis command latency in milliseconds"
+    }
+  ],
+  "log_counts": {
+    "payment-api:ERROR": 1991,
+    "payment-api:INFO": 960,
+    "payment-service:ERROR": 3351,
+    "payment-service:INFO": 804,
+    "payment-service:WARN": 258,
+    "postgres:INFO": 12,
+    "postgres:WARN": 382
+  },
+  "context": {
+    "topology": "topology/services.yaml",
+    "configs": "configs/",
+    "runbooks": "runbooks/"
+  },
+  "note": "ground_truth.json is the answer key for evaluation; do not give it to the agent under test."
+}

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working in `inc
 
 ## Purpose
 
-LLM-powered agents that analyze, triage, and act on incidents. TODO: confirm agent framework, tools, and guardrails.
+LLM-powered agents that perform root cause analysis and propose remediations (config diffs, runbook steps). Inputs come from `../incident-simulator/`: telemetry in `sample-output/<scenario>/` (`metrics.json`, `metrics.prom`, `logs.ndjson`, `manifest.json`) and context in `topology/services.yaml`, `configs/`, `runbooks/`. Never give agents `ground_truth.json`. TODO: confirm agent framework, tools, and guardrails.
 
 ## Commands
 

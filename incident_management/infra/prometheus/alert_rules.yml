@@ -1,0 +1,30 @@
+# One alert per simulator scenario. In live mode each incident lasts 60s, so `for` is short:
+# the alert fires about 15-25s into the incident and resolves once the metrics recover.
+groups:
+  - name: payment-incidents
+    rules:
+      - alert: DbConnectionPoolExhausted
+        expr: db_pool_utilization_percent >= 80 and db_pool_pending_requests > 0
+        for: 15s
+        labels:
+          severity: critical
+          team: payments
+        annotations:
+          summary: "payment-service database connection pool is exhausted"
+          description: >-
+            Pool utilization is {{ $value | printf "%.0f" }}% on {{ $labels.instance }} and requests
+            are waiting for a connection. Expect ConnectionPoolExhausted errors and 503s from payment-api.
+          runbook: incident-simulator/runbooks/db-connection-exhaustion.md
+
+      - alert: RedisMemoryExhausted
+        expr: redis_memory_utilization_percent >= 95
+        for: 15s
+        labels:
+          severity: critical
+          team: payments
+        annotations:
+          summary: "Redis is at its maxmemory limit"
+          description: >-
+            Redis memory is at {{ $value | printf "%.0f" }}% of maxmemory on {{ $labels.instance }}.
+            Expect evictions, a falling cache hit ratio, and "OOM command not allowed" write failures.
+          runbook: incident-simulator/runbooks/redis-memory-exhaustion.md

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working in `inc
 
 ## Purpose
 
-Takes in incident signals (e.g. alerts, logs, events) and normalizes them into incident records for downstream processing. TODO: confirm sources, schema, and output destination.
+Takes in incident signals (alerts, metrics, logs) and normalizes them into incident records for downstream processing. The first source is `../incident-simulator/` output: `metrics.prom` (OpenMetrics, backfillable into Prometheus), `metrics.json` (Prometheus query_range matrix), and `logs.ndjson` (one JSON log per line; target index pattern `logs-payments-*`). TODO: confirm schema and output destination.
 
 ## Commands
 

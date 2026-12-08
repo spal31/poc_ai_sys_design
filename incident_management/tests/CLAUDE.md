@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working in `inc
 
 ## Purpose
 
-Automated tests for the project. See also [../.claude/rules/testing.md](../.claude/rules/testing.md). TODO: confirm framework and how to run a single test.
+Reserved for cross-component / end-to-end tests. None exist yet. Component tests live with their component (for example `../incident-simulator/tests/`). Framework: stdlib `unittest`. See [../.claude/rules/testing.md](../.claude/rules/testing.md).
 
 ## Commands
 

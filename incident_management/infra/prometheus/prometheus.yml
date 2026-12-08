@@ -1,0 +1,19 @@
+global:
+  scrape_interval: 5s       # matches the simulator's live step (SIM_LIVE_STEP_SECONDS)
+  evaluation_interval: 5s
+
+rule_files:
+  - alert_rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: incident-simulator
+    # The simulator stands in for four services and labels each metric with its own
+    # service/instance/job. Keep those labels instead of overwriting them with the scrape target's.
+    honor_labels: true
+    static_configs:
+      - targets: ["host.docker.internal:9100"]

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-`incident_management/` is a new project with no application code yet. Update this file (commands, architecture) as soon as code lands — don't leave the TODOs below stale.
+Only `incident-simulator/` is implemented. `incident-ingestion/`, `incident-agents/` and `eval/` contain only a CLAUDE.md so far. Update this file as code lands; don't leave the TODOs below stale.
 
 ## Repository context
 
@@ -27,17 +27,21 @@ Each folder has its own CLAUDE.md with component-specific guidance:
 
 - `incident-ingestion/` — takes in incident signals and normalizes them
 - `incident-agents/` — LLM agents for triage and analysis
-- `incident-simulator/` — synthetic incident generator
+- `incident-simulator/` — deterministic metrics and log generator, plus the system context (topology, configs with deliberate misconfigurations, runbooks) that agents reason over. Implemented.
 - `eval/` — evaluation of agent output quality
-- `tests/` — automated tests
+- `tests/` — reserved for cross-component tests. Component tests live in `<component>/tests/`.
 
 ## Commands
 
-TODO: build / run / lint / test commands, including how to run a single test.
+- Infrastructure: `docker compose up -d` from this folder starts Prometheus (:9090), Alertmanager (:9093), Elasticsearch (:9200) and Kibana (:5601). Configs are in `infra/`. Prometheus scrapes the simulator's live mode at `host.docker.internal:9100`, and `infra/prometheus/alert_rules.yml` has one alert per scenario.
+- incident-simulator: see [incident-simulator/CLAUDE.md](incident-simulator/CLAUDE.md) (`python -m simulator --scenario all` for batch, `python -m simulator --live --scenario all` for live, `python -m unittest -v`, run from that folder).
+- Other components: TODO.
 
 ## Architecture
 
-See [docs/architecture.md](docs/architecture.md). TODO: summarize the big-picture flow here once it exists.
+Intended flow: `incident-simulator` produces telemetry (`metrics.prom` / `metrics.json` / `logs.ndjson`) plus context (`topology/`, `configs/`, `runbooks/`) → `incident-ingestion` loads and normalizes it → `incident-agents` do RCA and propose config/runbook remediations → `eval` scores agent output against the simulator's `ground_truth.json`. Only the first step exists today, in two forms: batch files, or live mode streaming into Prometheus/Elasticsearch, where Alertmanager raises `DbConnectionPoolExhausted` / `RedisMemoryExhausted`. Alertmanager has no receiver yet; ingestion would add a webhook in `infra/alertmanager/alertmanager.yml`. See [docs/architecture.md](docs/architecture.md) (still a TODO).
+
+`ground_truth.json` is an answer key. It must never be fed to agents. Only eval may read it.
 
 ## Claude Code project config
 
