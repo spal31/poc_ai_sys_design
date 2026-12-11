@@ -1,6 +1,6 @@
 # RULES — incident-ingestion
 
-These rules are mandatory for all code in `schemas/` and `adapters/`. A change that breaks a rule must update this file in the same change and say why.
+These rules are mandatory for all code in `schemas/` and `adapters/` (§1–7) and in `messaging/` and the outbox repository (§5, §8). A change that breaks a rule must update this file in the same change and say why.
 
 ## 1. Contract
 
@@ -35,7 +35,7 @@ These rules are mandatory for all code in `schemas/` and `adapters/`. A change t
 ## 5. Code style
 
 1. Target Python 3.14, the project convention, and stay runnable on 3.13 (the current local interpreter). Type hints on every function. `Any` is allowed only for the raw payload input type.
-2. Dependencies are stdlib and `pydantic` v2 only. A new runtime dependency needs a reason in the PR and goes in `requirements.txt`. Test-only tools go in `requirements-dev.txt`.
+2. Runtime dependencies are stdlib, `pydantic` v2, `kafka-python` (used only in `messaging/kafka_producer.py`) and `pg8000` (imported lazily, only in `repositories/`). pg8000 is used instead of psycopg because it is pure Python and needs no libpq DLL. A new runtime dependency needs a reason in the PR and goes in `requirements.txt`. Test-only tools go in `requirements-dev.txt`.
 3. Modules import with absolute, top-level paths (`from schemas.canonical import ...`), run from the `incident-ingestion/` root.
 4. Keep the public surface small and re-export it from the package `__init__.py`. Leading-underscore helpers are private.
 
@@ -50,3 +50,17 @@ These rules are mandatory for all code in `schemas/` and `adapters/`. A change t
 
 1. Never read `../incident-simulator/**/ground_truth.json`. It is eval's answer key.
 2. Transport (HTTP webhook), deduplication, persistence and publishing are separate layers (the `api/`, `services/`, `repositories/` and `messaging/` scaffold) that call `get_adapter(source).adapt(payload)`. They must not reach into adapter internals.
+
+## 8. Messaging (transactional outbox)
+
+These apply to `messaging/` and `repositories/outbox_repository.py`. The design is in [CLAUDE.md](CLAUDE.md#messaging-transactional-outbox).
+
+1. **No direct publishing.** Domain code never calls Kafka. It writes an `EventEnvelope` with `add_outbox_event(cursor, …)` in the same transaction as the state change, and only the outbox worker publishes.
+2. **Decoupling.** Only `messaging/kafka_producer.py` imports `kafka`. `messaging/outbox_publisher.py` depends on `messaging.events` and the `OutboxRepository` / `EventPublisher` protocols, and wires concrete implementations only inside `main()`. A test enforces that importing the worker loads neither `kafka` nor a DB driver.
+3. **Stable identity.** `event_id` is generated once, before the domain transaction, and never regenerated: not on retry, not on republish, not on replay. Serialization is deterministic, so a retry sends byte-identical messages.
+4. **Partition key.** Every signal event is keyed by `signal_id` (`EventEnvelope.partition_key`). An empty `signal_id` is rejected. Don't add a code path that publishes with another key or with no key.
+5. **Ack before state.** A row moves to `published` only after `publish` has returned a broker ack (`acks=all`). `acks` is not configurable.
+6. **Idempotent updates.** Every outbox state transition is guarded by `status = 'pending'`. Every transition except `mark_published` is also guarded by `locked_by = <worker>`. `add_outbox_event` is `ON CONFLICT (event_id) DO NOTHING`. Consumers must dedupe on `event_id`, because delivery is at-least-once.
+7. **Error classification.** Publishers raise only `TransientPublishError` or `PermanentPublishError`. Permanent means the record itself can never be accepted. Configuration and cluster errors are transient, and `max_attempts` bounds them. Unknown exceptions are treated as transient.
+8. **No payloads in logs or errors.** Log `event_id`, `event_type` and `signal_id` only. `last_error` stores the exception class and the broker message, truncated to 1000 chars, never payload content.
+9. **Tests are pure.** Worker and producer tests use fakes (an in-memory repository, a fake `KafkaProducer`, injected `monotonic` and `rand`). SQL tests need real PostgreSQL and are opt-in with `OUTBOX_TEST_POSTGRES=1`.

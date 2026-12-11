@@ -7,7 +7,7 @@ AI-assisted root cause analysis (RCA) and remediation for a payments system. The
 | Component | Status |
 |---|---|
 | [`incident-simulator/`](incident-simulator/) | Implemented |
-| [`incident-ingestion/`](incident-ingestion/) | Alert adapters implemented (Prometheus Alertmanager and Elasticsearch/Kibana payloads normalized to `CanonicalIncident`). No HTTP endpoint yet |
+| [`incident-ingestion/`](incident-ingestion/) | Alert adapters implemented (Prometheus Alertmanager and Elasticsearch/Kibana payloads normalized to `CanonicalIncident`). Transactional outbox relay (PostgreSQL → Kafka `incident.signals`) implemented. No HTTP endpoint yet |
 | [`incident-agents/`](incident-agents/), [`eval/`](eval/) | Not started |
 
 ## Incident simulator
@@ -92,3 +92,26 @@ python -m simulator --live --scenario all              # Ctrl+C to stop
 | http://localhost:5601 | Create a data view for `logs-payments-*` with time field `timestamp`, then filter on `level:ERROR` |
 
 Options: `--healthy-seconds`, `--incident-seconds`, `--step` (default 5 s, which matches the Prometheus scrape interval), `--cycles N`, `--metrics-port`, `--es-url`, `--no-es`. If Elasticsearch is down, logs are buffered and sent once it comes back. Each cycle's answer key is appended to `output/live/incidents.ndjson` for eval.
+
+## Incident ingestion
+
+[`incident-ingestion/`](incident-ingestion/) normalizes Alertmanager and Kibana payloads into a `CanonicalIncident` and publishes events through a **transactional outbox**:
+
+```
+domain transaction ──► outbox_events (PostgreSQL) ──► outbox worker ──acks=all──► Kafka incident.signals
+   (state + event, one commit)      poll, lease, retry/backoff, dead-letter        key = signal_id
+```
+
+- **At-least-once.** A row is marked published only after the broker acks. Consumers dedupe on `event_id`, which stays the same across retries.
+- **Ordered per signal.** Messages are keyed by `signal_id`, and a signal's events never overtake each other, including across retries and workers.
+- **Retries.** Transient failures retry with capped exponential backoff. Permanent failures, or `OUTBOX_MAX_ATTEMPTS` exhausted, move the row to `status = 'failed'`.
+
+```bash
+docker compose up -d postgres kafka                   # from incident_management/
+cd incident-ingestion
+python -m pip install -r requirements-dev.txt
+python -m pytest -v                                   # unit tests, no containers needed
+python -m messaging.outbox_publisher                  # run the relay (Ctrl+C to stop)
+```
+
+Configuration (env vars), the wire format and the error policy are documented in [`incident-ingestion/CLAUDE.md`](incident-ingestion/CLAUDE.md#messaging-transactional-outbox). Mandatory rules are in [`incident-ingestion/RULES.md`](incident-ingestion/RULES.md) §8.

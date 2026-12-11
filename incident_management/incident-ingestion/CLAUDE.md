@@ -11,20 +11,24 @@ Takes in alert payloads from monitoring sources and normalizes them into one can
 | `prometheus` | Alertmanager webhook v4 (batch of alerts) | `adapters/prometheus.py::PrometheusAdapter` |
 | `elasticsearch` | Kibana rule webhook connector, using the body template below | `adapters/elasticsearch.py::ElasticsearchAdapter` |
 
-Status: only the normalization layer exists. There is no HTTP endpoint, dedup, persistence or Kafka publishing yet. The empty scaffold for those layers sits at the top level: `api/`, `core/`, `services/`, `repositories/`, `messaging/`, `main.py`. `Dockerfile` is empty.
+Status: the normalization layer and the **transactional outbox** exist: Postgres `outbox_events` → Kafka `incident.signals`, see [Messaging](#messaging-transactional-outbox). Settings are in `core/config.py`. Nothing writes to the outbox yet. There is still no HTTP endpoint, dedup, or incident persistence. These scaffold files are still empty: `api/`, `core/dependencies.py`, `services/`, `repositories/{event,incident}_repository.py`, `main.py`, `Dockerfile`.
 
 ## Commands
 
 Run from this folder (`incident-ingestion/`):
 
 ```bash
-python -m pip install -r requirements-dev.txt   # pydantic + pytest
+python -m pip install -r requirements-dev.txt   # pydantic, kafka-python, pg8000 + pytest
 python -m pytest -v                             # full suite (no network or containers needed)
 python -m pytest tests/test_prometheus_adapter.py::test_resolved_alert -v   # single test
 python -c "from adapters import get_adapter; print(get_adapter('prometheus').adapt(open('tests/fixtures/alertmanager_firing.json').read()))"
+
+# Outbox relay (needs `docker compose up -d postgres kafka` from ..)
+python -m messaging.outbox_publisher            # creates the table and topic, then polls; Ctrl+C stops
+OUTBOX_TEST_POSTGRES=1 python -m pytest tests/test_outbox_repository.py -v   # SQL integration tests
 ```
 
-On Windows, use `python -m pip`. The `pip` shim may not be executable.
+On Windows, use `python -m pip`. The `pip` shim may not be executable. The Postgres driver is `pg8000` (pure Python) rather than psycopg: Application Control on the dev machine blocks psycopg's libpq DLL.
 
 ## Architecture
 
@@ -55,7 +59,75 @@ errors: AdapterError ← PayloadValidationError | UnknownSourceError
 | `adapters/base.py` | `AlertAdapter` ABC, `AdapterError`, `PayloadValidationError`, `UnknownSourceError`, `utc_now` |
 | `adapters/prometheus.py`, `adapters/elasticsearch.py` | concrete adapters |
 | `adapters/__init__.py` | `ADAPTERS` registry, `get_adapter` |
-| `tests/` | pytest suites per adapter, canonical schema and registry. `tests/fixtures/*.json` holds sample payloads |
+| `core/config.py` | `KafkaSettings`, `PostgresSettings`, `OutboxSettings`, each with `from_env()` and validation |
+| `messaging/events.py` | Broker-neutral contract: `EventEnvelope`, `OutboxRecord`, `PublishReceipt`, `EventPublisher` protocol, `TransientPublishError` / `PermanentPublishError` |
+| `messaging/kafka_producer.py` | `KafkaEventProducer` (the only module that imports `kafka`), `serialize_envelope`, `message_key`, `message_headers`, `producer_config` |
+| `messaging/outbox_publisher.py` | `OutboxPublisher` worker, `OutboxRepository` protocol, `backoff_delay`, `main()` |
+| `repositories/outbox_repository.py` | `PostgresOutboxRepository` (relay side), `add_outbox_event` (domain write side), `schema_ddl` |
+| `tests/` | pytest suites per adapter, canonical schema, registry, Kafka producer, outbox worker and outbox repository. `tests/fixtures/*.json` holds sample payloads |
+
+## Messaging (transactional outbox)
+
+```
+domain transaction (future services/)            outbox worker (python -m messaging.outbox_publisher)
+  ├─ write incident state                          loop:
+  └─ add_outbox_event(cursor, envelope) ──┐          1. claim_batch: lease due pending rows (Postgres)
+          same COMMIT                     │          2. KafkaEventProducer.publish → wait for ack (acks=all)
+                                          ▼          3. mark_published(event_id, partition, offset)
+                         outbox_events (Postgres) ◄─ 4. transient error → schedule_retry (backoff)
+                                                        permanent / max_attempts → mark_failed (dead letter)
+                                                   ──► Kafka topic incident.signals, key = signal_id
+```
+
+`OutboxPublisher` depends only on `messaging/events.py` and two protocols: `OutboxRepository` and `EventPublisher`. Kafka and Postgres are wired in `main()`, and a test checks that importing the worker loads neither `kafka` nor a DB driver.
+
+**Guarantees**
+
+- **At-least-once.** A row becomes `published` only after the broker acks. A crash between the ack and the update lets the lease expire, and the row is republished. **Consumers must dedupe on `event_id`**, which is set once at enqueue and identical on every retry. It is in the JSON body and in the `event_id` header.
+- **Per-signal ordering.** The Kafka key is `signal_id`, so one partition per signal. The claim query skips any row whose earlier pending sibling (same `signal_id`) is backing off or leased. Within a batch, a transient failure releases that signal's later rows unpublished. Claims are serialized with `pg_advisory_xact_lock`. The producer uses `acks=all` and idempotence, so the client's internal retries can't reorder records. A dead-lettered row stops blocking its signal.
+- **Idempotent state updates.** `add_outbox_event` uses `ON CONFLICT (event_id) DO NOTHING`. `mark_published` only moves `pending` rows. `schedule_retry`, `mark_failed` and `release` also require the caller to hold the lease (`locked_by`), so a worker whose lease expired can't clobber the new holder.
+- **Leases, not long transactions.** Each repository call is its own short transaction. A worker stops publishing from a batch once less than `publish timeout` remains on its lease, and releases the rest.
+
+**Error policy** (`kafka_producer.py`): permanent = the record itself is bad (`MessageSizeTooLargeError`, `RecordListTooLargeError`, `InvalidRecordError`, payload not JSON-serializable). Everything else is transient, including ACL and unknown-topic errors, because an operator can fix those. Unexpected exceptions are retried too. `OUTBOX_MAX_ATTEMPTS` bounds every retry loop. To replay dead letters: `UPDATE outbox_events SET status='pending', attempts=0, next_attempt_at=now() WHERE status='failed' AND ...`.
+
+**Wire format** (`incident.signals`): key `signal_id` (UTF-8). Value is compact JSON with sorted keys: `{"event_id","event_type","occurred_at" (UTC, Z),"payload","schema_version","signal_id"}`. Headers `event_id`, `event_type`, `schema_version`, `content_type`. Changing these fields means bumping `ENVELOPE_SCHEMA_VERSION`.
+
+**Configuration** (env vars, defaults match `../docker-compose.yml`):
+
+| Var | Default | Notes |
+|---|---|---|
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | comma-separated |
+| `KAFKA_CLIENT_ID` | `incident-ingestion` | |
+| `KAFKA_SIGNALS_TOPIC` | `incident.signals` | |
+| `KAFKA_TOPIC_PARTITIONS` / `KAFKA_TOPIC_REPLICATION_FACTOR` | `3` / `1` | used when the worker creates the topic |
+| `KAFKA_CREATE_TOPIC` | `true` | create the topic at startup if missing |
+| `KAFKA_REQUEST_TIMEOUT_MS` / `KAFKA_DELIVERY_TIMEOUT_MS` / `KAFKA_MAX_BLOCK_MS` | `10000` / `30000` / `10000` | delivery timeout bounds the ack wait. Max publish time = max_block + delivery + 1 s |
+| `POSTGRES_HOST` / `POSTGRES_PORT` / `POSTGRES_USER` / `POSTGRES_DB` | `localhost` / `5432` / `incident` / `incidents` | |
+| `POSTGRES_PASSWORD` | `incident` | put real values in `.env` |
+| `OUTBOX_POLL_INTERVAL_SECONDS` | `1.0` | idle wait. A full batch re-polls immediately |
+| `OUTBOX_BATCH_SIZE` | `100` | |
+| `OUTBOX_LEASE_SECONDS` | `120` | must exceed max publish time (41 s by default) |
+| `OUTBOX_MAX_ATTEMPTS` | `10` | then `failed` |
+| `OUTBOX_BACKOFF_BASE_SECONDS` / `OUTBOX_BACKOFF_MAX_SECONDS` | `1` / `300` | delay = `min(max, base·2^(n-1))`, jittered to 50–100 % |
+| `OUTBOX_CREATE_SCHEMA` | `true` | run `CREATE TABLE IF NOT EXISTS` at startup |
+| `LOG_LEVEL` | `INFO` | |
+
+**Producing events from domain code** (once `services/` exists):
+
+```python
+envelope = EventEnvelope(event_id=uuid4(), event_type="signal.received", signal_id=signal_id,
+                         occurred_at=incident.received_at, payload=incident.model_dump(mode="json"))
+cur = conn.cursor()
+try:                                   # one transaction: both rows or neither
+    save_incident(cur, incident)
+    add_outbox_event(cur, envelope)
+    conn.commit()
+except Exception:
+    conn.rollback()
+    raise
+```
+
+Never publish to Kafka directly from request handlers. Generate `event_id` once, before the transaction, and reuse it if the transaction is retried.
 
 ### Canonical fields (schema version 1)
 

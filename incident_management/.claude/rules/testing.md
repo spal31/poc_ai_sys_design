@@ -9,5 +9,6 @@
   - Ingestion, full suite: `python -m pytest -v`
   - Ingestion, single test: `python -m pytest tests/test_prometheus_adapter.py::test_resolved_alert -v`
 - incident-simulator tests generate artifacts into temp dirs. They have no external dependencies.
-- incident-ingestion tests are pure: they use a fixed clock and need no network or containers.
-- TODO: decide how Kafka, Redis, and LLM calls are faked or containerized once ingestion and agents exist.
+- incident-ingestion tests are pure: they use a fixed clock and need no network or containers. Kafka is faked with an in-memory `KafkaProducer` stand-in. The outbox worker runs against an in-memory `OutboxRepository` with injected `monotonic` and `rand`.
+- Outbox SQL tests (`tests/test_outbox_repository.py`, `test_pg_*`) need real PostgreSQL and are skipped unless `OUTBOX_TEST_POSTGRES=1`: `docker compose up -d postgres`, then `OUTBOX_TEST_POSTGRES=1 python -m pytest tests/test_outbox_repository.py -v`. Each run uses a throwaway table.
+- TODO: decide how Redis and LLM calls are faked or containerized once agents exist.

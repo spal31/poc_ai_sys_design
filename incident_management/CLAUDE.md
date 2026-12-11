@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-`incident-simulator/` is implemented. `incident-ingestion/` has its normalization layer: Pydantic schemas and Adapter-pattern adapters for Prometheus Alertmanager and Elasticsearch/Kibana payloads. It has no HTTP endpoint, dedup or publishing yet, and its service-layer folders (`api/`, `core/`, `services/`, `repositories/`, `messaging/`, `main.py`) are empty scaffolds. `incident-agents/` and `eval/` contain only a CLAUDE.md so far. Update this file as code lands; don't leave the TODOs below stale.
+`incident-simulator/` is implemented. `incident-ingestion/` has its normalization layer: Pydantic schemas and Adapter-pattern adapters for Prometheus Alertmanager and Elasticsearch/Kibana payloads. It also has a transactional outbox (`messaging/`, `repositories/outbox_repository.py`, `core/config.py`): a worker relays PostgreSQL `outbox_events` rows to the Kafka topic `incident.signals`, keyed by `signal_id`, with at-least-once delivery. Nothing writes to the outbox yet. There is no HTTP endpoint or dedup, and `api/`, `services/`, the other repositories and `main.py` are still empty scaffolds. `incident-agents/` and `eval/` contain only a CLAUDE.md so far. Update this file as code lands; don't leave the TODOs below stale.
 
 ## Repository context
 
@@ -25,7 +25,7 @@ Conventions those projects share, which this project should follow unless there'
 
 Each folder has its own CLAUDE.md with component-specific guidance:
 
-- `incident-ingestion/` — normalizes alert payloads (Prometheus Alertmanager, Elasticsearch/Kibana) into a `CanonicalIncident` via one adapter per source. Strict standards are in `incident-ingestion/RULES.md`. Adapters implemented.
+- `incident-ingestion/` — normalizes alert payloads (Prometheus Alertmanager, Elasticsearch/Kibana) into a `CanonicalIncident` via one adapter per source. It also relays outbox events to Kafka. Strict standards are in `incident-ingestion/RULES.md`. Adapters and outbox relay implemented.
 - `incident-agents/` — LLM agents for triage and analysis
 - `incident-simulator/` — deterministic metrics and log generator, plus the system context (topology, configs with deliberate misconfigurations, runbooks) that agents reason over. Implemented.
 - `eval/` — evaluation of agent output quality
@@ -33,14 +33,14 @@ Each folder has its own CLAUDE.md with component-specific guidance:
 
 ## Commands
 
-- Infrastructure: `docker compose up -d` from this folder starts Prometheus (:9090), Alertmanager (:9093), Elasticsearch (:9200) and Kibana (:5601). Configs are in `infra/`. Prometheus scrapes the simulator's live mode at `host.docker.internal:9100`, and `infra/prometheus/alert_rules.yml` has one alert per scenario.
+- Infrastructure: `docker compose up -d` from this folder starts Prometheus (:9090), Alertmanager (:9093), Elasticsearch (:9200), Kibana (:5601), PostgreSQL (:5432, ingestion outbox) and Kafka (:9092, KRaft; same host port as `../transaction_fraud_detection`, so run one at a time). Configs are in `infra/`. Prometheus scrapes the simulator's live mode at `host.docker.internal:9100`, and `infra/prometheus/alert_rules.yml` has one alert per scenario.
 - incident-simulator: see [incident-simulator/CLAUDE.md](incident-simulator/CLAUDE.md) (`python -m simulator --scenario all` for batch, `python -m simulator --live --scenario all` for live, `python -m unittest -v`, run from that folder).
-- incident-ingestion: see [incident-ingestion/CLAUDE.md](incident-ingestion/CLAUDE.md) (`python -m pip install -r requirements-dev.txt`, then `python -m pytest -v`, run from that folder).
+- incident-ingestion: see [incident-ingestion/CLAUDE.md](incident-ingestion/CLAUDE.md) (`python -m pip install -r requirements-dev.txt`, then `python -m pytest -v`, run from that folder; `python -m messaging.outbox_publisher` runs the outbox relay).
 - Other components: TODO.
 
 ## Architecture
 
-Intended flow: `incident-simulator` produces telemetry (`metrics.prom` / `metrics.json` / `logs.ndjson`) plus context (`topology/`, `configs/`, `runbooks/`) → `incident-ingestion` loads and normalizes it → `incident-agents` do RCA and propose config/runbook remediations → `eval` scores agent output against the simulator's `ground_truth.json`. Ingestion's adapters (`get_adapter(source).adapt(payload)` → `list[CanonicalIncident]`) exist but nothing calls them yet. The simulator exists in two forms: batch files, or live mode streaming into Prometheus/Elasticsearch, where Alertmanager raises `DbConnectionPoolExhausted` / `RedisMemoryExhausted`. Alertmanager has no receiver yet; ingestion would add a webhook in `infra/alertmanager/alertmanager.yml`. See [docs/architecture.md](docs/architecture.md) (still a TODO).
+Intended flow: `incident-simulator` produces telemetry (`metrics.prom` / `metrics.json` / `logs.ndjson`) plus context (`topology/`, `configs/`, `runbooks/`) → `incident-ingestion` loads and normalizes it → `incident-agents` do RCA and propose config/runbook remediations → `eval` scores agent output against the simulator's `ground_truth.json`. Ingestion's adapters (`get_adapter(source).adapt(payload)` → `list[CanonicalIncident]`) exist but nothing calls them yet. Downstream, ingestion publishes through a transactional outbox (Postgres → Kafka `incident.signals`, consumers dedupe on `event_id`). The agents will consume that topic. The simulator exists in two forms: batch files, or live mode streaming into Prometheus/Elasticsearch, where Alertmanager raises `DbConnectionPoolExhausted` / `RedisMemoryExhausted`. Alertmanager has no receiver yet; ingestion would add a webhook in `infra/alertmanager/alertmanager.yml`. See [docs/architecture.md](docs/architecture.md) (still a TODO).
 
 `ground_truth.json` is an answer key. It must never be fed to agents. Only eval may read it.
 
