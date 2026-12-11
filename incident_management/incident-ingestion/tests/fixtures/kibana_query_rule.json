@@ -1,0 +1,23 @@
+{
+  "rule": {
+    "id": "6f1c2a40-3b1e-11ef-9a4c-0242ac120002",
+    "name": "PaymentApi5xxSpike",
+    "type": ".es-query",
+    "tags": ["service:payment-api", "team:payments", "severity:high", "runbook:incident-simulator/runbooks/db-connection-exhaustion.md", "payments"],
+    "url": "http://localhost:5601/app/management/insightsAndAlerting/triggersActions/rule/6f1c2a40-3b1e-11ef-9a4c-0242ac120002"
+  },
+  "alert": {
+    "id": "query matched",
+    "action_group": "query matched",
+    "flapping": false
+  },
+  "context": {
+    "title": "rule 'PaymentApi5xxSpike' matched query",
+    "message": "Document count is 42 in the last 1m in logs-payments-* index. Alert when greater than 20.",
+    "value": "42",
+    "conditions": "Number of matching documents is greater than 20"
+  },
+  "date": "2026-12-08T10:05:30.000Z",
+  "status": "active",
+  "kibana_base_url": "http://localhost:5601"
+}
