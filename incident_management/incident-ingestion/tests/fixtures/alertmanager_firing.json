@@ -1,0 +1,43 @@
+{
+  "version": "4",
+  "groupKey": "{}:{alertname=\"DbConnectionPoolExhausted\"}",
+  "truncatedAlerts": 0,
+  "status": "firing",
+  "receiver": "incident-ingestion",
+  "groupLabels": {"alertname": "DbConnectionPoolExhausted"},
+  "commonLabels": {
+    "alertname": "DbConnectionPoolExhausted",
+    "instance": "payment-service:9103",
+    "job": "payment-service",
+    "service": "payment-service",
+    "severity": "critical",
+    "team": "payments"
+  },
+  "commonAnnotations": {
+    "summary": "payment-service database connection pool is exhausted",
+    "runbook": "incident-simulator/runbooks/db-connection-exhaustion.md"
+  },
+  "externalURL": "http://localhost:9093",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "DbConnectionPoolExhausted",
+        "instance": "payment-service:9103",
+        "job": "payment-service",
+        "service": "payment-service",
+        "severity": "critical",
+        "team": "payments"
+      },
+      "annotations": {
+        "summary": "payment-service database connection pool is exhausted",
+        "description": "Pool utilization is 100% on payment-service:9103 and requests are waiting for a connection. Expect ConnectionPoolExhausted errors and 503s from payment-api.",
+        "runbook": "incident-simulator/runbooks/db-connection-exhaustion.md"
+      },
+      "startsAt": "2026-12-08T10:05:20.000Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://localhost:9090/graph?g0.expr=db_pool_utilization_percent+%3E%3D+80",
+      "fingerprint": "a1b2c3d4e5f60718"
+    }
+  ]
+}

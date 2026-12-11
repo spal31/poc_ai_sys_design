@@ -7,7 +7,8 @@ AI-assisted root cause analysis (RCA) and remediation for a payments system. The
 | Component | Status |
 |---|---|
 | [`incident-simulator/`](incident-simulator/) | Implemented |
-| [`incident-ingestion/`](incident-ingestion/), [`incident-agents/`](incident-agents/), [`eval/`](eval/) | Not started |
+| [`incident-ingestion/`](incident-ingestion/) | Alert adapters implemented (Prometheus Alertmanager and Elasticsearch/Kibana payloads normalized to `CanonicalIncident`). No HTTP endpoint yet |
+| [`incident-agents/`](incident-agents/), [`eval/`](eval/) | Not started |
 
 ## Incident simulator
 
