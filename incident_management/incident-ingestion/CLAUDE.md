@@ -11,7 +11,7 @@ Takes in alert payloads from monitoring sources and normalizes them into one can
 | `prometheus` | Alertmanager webhook v4 (batch of alerts) | `adapters/prometheus.py::PrometheusAdapter` |
 | `elasticsearch` | Kibana rule webhook connector, using the body template below | `adapters/elasticsearch.py::ElasticsearchAdapter` |
 
-Status: only the normalization layer exists. There is no HTTP endpoint, dedup, persistence or Kafka publishing yet. `app/` is an empty scaffold for those layers (`api/`, `services/`, `repositories/`, `messaging/`). `Dockerfile` is empty.
+Status: only the normalization layer exists. There is no HTTP endpoint, dedup, persistence or Kafka publishing yet. The empty scaffold for those layers sits at the top level: `api/`, `core/`, `services/`, `repositories/`, `messaging/`, `main.py`. `Dockerfile` is empty.
 
 ## Commands
 

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-`incident-simulator/` is implemented. `incident-ingestion/` has its normalization layer: Pydantic schemas and Adapter-pattern adapters for Prometheus Alertmanager and Elasticsearch/Kibana payloads. It has no HTTP endpoint, dedup or publishing yet, and `app/` is an empty scaffold. `incident-agents/` and `eval/` contain only a CLAUDE.md so far. Update this file as code lands; don't leave the TODOs below stale.
+`incident-simulator/` is implemented. `incident-ingestion/` has its normalization layer: Pydantic schemas and Adapter-pattern adapters for Prometheus Alertmanager and Elasticsearch/Kibana payloads. It has no HTTP endpoint, dedup or publishing yet, and its service-layer folders (`api/`, `core/`, `services/`, `repositories/`, `messaging/`, `main.py`) are empty scaffolds. `incident-agents/` and `eval/` contain only a CLAUDE.md so far. Update this file as code lands; don't leave the TODOs below stale.
 
 ## Repository context
 

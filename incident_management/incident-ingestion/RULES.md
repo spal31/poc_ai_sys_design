@@ -49,4 +49,4 @@ These rules are mandatory for all code in `schemas/` and `adapters/`. A change t
 ## 7. Boundaries
 
 1. Never read `../incident-simulator/**/ground_truth.json`. It is eval's answer key.
-2. Transport (HTTP webhook), deduplication, persistence and publishing are separate layers (the `app/` scaffold) that call `get_adapter(source).adapt(payload)`. They must not reach into adapter internals.
+2. Transport (HTTP webhook), deduplication, persistence and publishing are separate layers (the `api/`, `services/`, `repositories/` and `messaging/` scaffold) that call `get_adapter(source).adapt(payload)`. They must not reach into adapter internals.
