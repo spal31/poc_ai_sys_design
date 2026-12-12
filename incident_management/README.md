@@ -7,7 +7,7 @@ AI-assisted root cause analysis (RCA) and remediation for a payments system. The
 | Component | Status |
 |---|---|
 | [`incident-simulator/`](incident-simulator/) | Implemented |
-| [`incident-ingestion/`](incident-ingestion/) | Alert adapters implemented (Prometheus Alertmanager and Elasticsearch/Kibana payloads normalized to `CanonicalIncident`). Transactional outbox relay (PostgreSQL → Kafka `incident.signals`) implemented. No HTTP endpoint yet |
+| [`incident-ingestion/`](incident-ingestion/) | Alert adapters implemented (Prometheus Alertmanager and Elasticsearch/Kibana payloads normalized to `CanonicalIncident`). Service layer (validation, normalization, enrichment), HTTP API (webhook + incident queries) and the transactional outbox relay (PostgreSQL → Kafka `incident.signals`) implemented |
 | [`incident-agents/`](incident-agents/), [`eval/`](eval/) | Not started |
 
 ## Incident simulator
@@ -95,23 +95,97 @@ Options: `--healthy-seconds`, `--incident-seconds`, `--step` (default 5 s, which
 
 ## Incident ingestion
 
-[`incident-ingestion/`](incident-ingestion/) normalizes Alertmanager and Kibana payloads into a `CanonicalIncident` and publishes events through a **transactional outbox**:
+[`incident-ingestion/`](incident-ingestion/) receives Alertmanager and Kibana webhooks over HTTP, validates, normalizes and enriches them into a `CanonicalIncident`, stores the incident, and publishes an event through a **transactional outbox**:
 
 ```
-domain transaction ──► outbox_events (PostgreSQL) ──► outbox worker ──acks=all──► Kafka incident.signals
-   (state + event, one commit)      poll, lease, retry/backoff, dead-letter        key = signal_id
+webhook ─► API ─► IngestionService ─► incidents + outbox_events (PostgreSQL, one commit)
+                                            │
+                          outbox worker ──acks=all──► Kafka incident.signals (key = signal_id)
 ```
 
-- **At-least-once.** A row is marked published only after the broker acks. Consumers dedupe on `event_id`, which stays the same across retries.
+- **At-least-once.** A row is marked published only after the broker acks. Consumers dedupe on `event_id`, which is deterministic per notification, so a webhook retry is detected as a duplicate.
 - **Ordered per signal.** Messages are keyed by `signal_id`, and a signal's events never overtake each other, including across retries and workers.
 - **Retries.** Transient failures retry with capped exponential backoff. Permanent failures, or `OUTBOX_MAX_ATTEMPTS` exhausted, move the row to `status = 'failed'`.
 
+### Running the ingestion service
+
+Prerequisites: Docker, Python 3.13+. Run every `python` command from `incident-ingestion/`. Use Git Bash on Windows for the `curl` and `docker compose exec` examples.
+
+**1. Start PostgreSQL and Kafka** (from `incident_management/`). Kafka uses host port 9092, the same as `../transaction_fraud_detection`, so run only one of them.
+
 ```bash
-docker compose up -d postgres kafka                   # from incident_management/
-cd incident-ingestion
-python -m pip install -r requirements-dev.txt
-python -m pytest -v                                   # unit tests, no containers needed
-python -m messaging.outbox_publisher                  # run the relay (Ctrl+C to stop)
+docker compose up -d postgres kafka
+docker compose ps                                    # both should be "running"
 ```
 
-Configuration (env vars), the wire format and the error policy are documented in [`incident-ingestion/CLAUDE.md`](incident-ingestion/CLAUDE.md#messaging-transactional-outbox). Mandatory rules are in [`incident-ingestion/RULES.md`](incident-ingestion/RULES.md) §8.
+**2. Install dependencies**
+
+```bash
+cd incident-ingestion
+python -m pip install -r requirements-dev.txt        # use `python -m pip`: the pip shim may be blocked on Windows
+python -m pytest -q                                  # optional: unit tests, no containers needed
+```
+
+**3. Create the tables and the Kafka topic** (idempotent). They are declared in `provisioning/`.
+
+```bash
+python -m provisioning.apply                         # or `sql` / `kafka` to do one half
+```
+
+**4. Start the outbox worker** (terminal 1). It relays `outbox_events` rows to Kafka. Leave it running (Ctrl+C stops it).
+
+```bash
+python -m messaging.outbox_publisher
+```
+
+**5. Start the HTTP API** (terminal 2)
+
+```bash
+uvicorn main:create_app --factory --port 8000
+curl http://localhost:8000/healthz                   # {"status":"ok"}
+```
+
+Interactive API docs are at http://localhost:8000/docs.
+
+**6. Send a test alert.** The fixtures are real-shaped payloads.
+
+```bash
+curl -i -X POST http://localhost:8000/api/v1/ingestion/webhooks/prometheus \
+  -H "Content-Type: application/json" \
+  --data-binary @tests/fixtures/alertmanager_firing.json
+# HTTP/1.1 202 Accepted
+# {"source":"prometheus","accepted":1,"incidents":[{"incident_id":"...","outcome":"created"}]}
+```
+
+The fixtures carry fixed December 2026 timestamps. A firing alert is accepted whatever its age, but a *resolved* alert older than 7 days is rejected as `stale_event` (422). If `alertmanager_resolved.json` gets that error, edit its dates or raise `INGEST_MAX_RESOLVED_AGE_SECONDS`. Sending the same payload again returns `"outcome":"duplicate"`. To try the Kibana format, post `tests/fixtures/kibana_query_rule.json` to `/webhooks/elasticsearch`.
+
+**7. Query incidents**
+
+```bash
+curl "http://localhost:8000/api/v1/incidents?severity=critical&limit=10"
+curl http://localhost:8000/api/v1/incidents/<incident_id>
+```
+
+**8. Check the event reached Kafka**
+
+```bash
+docker compose exec kafka //opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic incident.signals --from-beginning --max-messages 1
+```
+
+Status codes: `202` accepted, `400` malformed payload, `404` unknown source, `413` body too large, `422` business-rule violation (the body lists every rule code), `503` storage down (nothing stored, safe to retry).
+
+**Optional: let Alertmanager call the service.** Add the `webhook_configs` example from the comment in `infra/alertmanager/alertmanager.yml`, but use `url: http://host.docker.internal:8000/api/v1/ingestion/webhooks/prometheus` and `send_resolved: true`, then restart Alertmanager and run the simulator in live mode (see above).
+
+**Configuration.** Everything has a local default matching `docker-compose.yml`. Put overrides, and any real `POSTGRES_PASSWORD`, in the shell environment or a gitignored `.env`. Useful variables: `INGEST_DEFAULT_ENVIRONMENT` (default `production`), `INGEST_MAX_RESOLVED_AGE_SECONDS`, `POSTGRES_*`, `KAFKA_BOOTSTRAP_SERVERS`, `OUTBOX_*`. Once `provisioning.apply` has run, set `INGEST_CREATE_SCHEMA=false`, `OUTBOX_CREATE_SCHEMA=false` and `KAFKA_CREATE_TOPIC=false`.
+
+**Troubleshooting**
+
+| Symptom | Cause |
+|---|---|
+| Webhook returns `503 storage_unavailable` | PostgreSQL isn't up, or the `outbox_events` table doesn't exist yet. Run step 3 |
+| Webhook returns `422` | A business rule failed. Read `violations[].code` (for example `unsupported_severity`, `missing_service`) |
+| Events stay in `outbox_events` with `status='pending'` | The worker (step 4) isn't running, or Kafka is unreachable. The worker logs the retry |
+| `docker compose exec` path errors on Windows | Keep the leading `//` in `//opt/kafka/...` (Git Bash path conversion) |
+
+Configuration (env vars), the wire format, validation and normalization rules, and the API contracts are in [`incident-ingestion/CLAUDE.md`](incident-ingestion/CLAUDE.md). A tour of the code is in [`incident-ingestion/CODE_GUIDE.md`](incident-ingestion/CODE_GUIDE.md). Mandatory rules are in [`incident-ingestion/RULES.md`](incident-ingestion/RULES.md).

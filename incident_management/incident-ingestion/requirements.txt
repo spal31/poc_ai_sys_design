@@ -1,3 +1,5 @@
 pydantic>=2.7
 kafka-python>=3.0
 pg8000>=1.31
+fastapi>=0.115
+uvicorn>=0.30

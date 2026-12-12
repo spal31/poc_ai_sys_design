@@ -12,7 +12,7 @@ from enum import StrEnum
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
 
 class AlertSource(StrEnum):
@@ -23,6 +23,22 @@ class AlertSource(StrEnum):
 class IncidentStatus(StrEnum):
     FIRING = "firing"
     RESOLVED = "resolved"
+
+
+class Priority(StrEnum):
+    """Incident priority derived from severity by the normalization service (P1 is most urgent)."""
+
+    P1 = "P1"
+    P2 = "P2"
+    P3 = "P3"
+    P4 = "P4"
+
+
+class SignalType(StrEnum):
+    METRIC = "metric"
+    LOG = "log"
+    TRACE = "trace"
+    EVENT = "event"
 
 
 class Severity(StrEnum):
@@ -69,9 +85,13 @@ class CanonicalIncident(BaseModel):
     title: str = Field(min_length=1)
     description: str | None = None
     severity: Severity
+    priority: Priority | None = None
     status: IncidentStatus
     service: str | None = None
     team: str | None = None
+    environment: str | None = None
+    resource: str | None = None
+    signal_type: SignalType | None = None
     started_at: AwareDatetime
     ended_at: AwareDatetime | None = None
     runbook_url: str | None = None

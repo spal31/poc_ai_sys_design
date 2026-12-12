@@ -45,6 +45,7 @@ from messaging.events import (
     PublishReceipt,
     TransientPublishError,
 )
+from provisioning import TopicSpec
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +83,46 @@ class AdminClient(Protocol):
     def create_topics(self, new_topics: Sequence[NewTopic], **kwargs: Any) -> Any: ...
 
     def close(self) -> None: ...
+
+
+def create_topics(
+    settings: KafkaSettings,
+    specs: Sequence[TopicSpec],
+    admin_factory: Callable[[], AdminClient] | None = None,
+) -> dict[str, bool]:
+    """Create each declared topic (see ``provisioning/kafka/topics.json``). Maps name -> created by this call.
+
+    Existing topics are left alone (their partitions and config are NOT altered). Other errors propagate.
+    """
+    factory = admin_factory or (
+        lambda: KafkaAdminClient(
+            bootstrap_servers=list(settings.bootstrap_servers),
+            client_id=f"{settings.client_id}-admin",
+            request_timeout_ms=settings.request_timeout_ms,
+        )
+    )
+    admin = factory()
+    result: dict[str, bool] = {}
+    try:
+        for spec in specs:
+            try:
+                admin.create_topics(
+                    [
+                        NewTopic(
+                            name=spec.name,
+                            num_partitions=spec.partitions,
+                            replication_factor=spec.replication_factor,
+                            topic_configs=dict(spec.config) or None,
+                        )
+                    ]
+                )
+                result[spec.name] = True
+                logger.info("created kafka topic %s", spec.name)
+            except TopicAlreadyExistsError:
+                result[spec.name] = False
+    finally:
+        admin.close()
+    return result
 
 
 def serialize_envelope(envelope: EventEnvelope) -> bytes:

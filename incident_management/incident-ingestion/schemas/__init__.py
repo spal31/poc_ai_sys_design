@@ -3,7 +3,9 @@ from schemas.canonical import (
     AlertSource,
     CanonicalIncident,
     IncidentStatus,
+    Priority,
     Severity,
+    SignalType,
     make_incident_id,
 )
 from schemas.elasticsearch import KibanaAlert, KibanaAlertPayload, KibanaContext, KibanaRule
@@ -20,6 +22,8 @@ __all__ = [
     "KibanaAlertPayload",
     "KibanaContext",
     "KibanaRule",
+    "Priority",
     "Severity",
+    "SignalType",
     "make_incident_id",
 ]

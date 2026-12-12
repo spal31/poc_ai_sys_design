@@ -38,6 +38,7 @@ from uuid import UUID
 
 from core.config import PostgresSettings
 from messaging.events import EventEnvelope, OutboxRecord, PublishReceipt
+from provisioning import load_statements
 
 logger = logging.getLogger(__name__)
 
@@ -72,36 +73,8 @@ def _check_table(table: str) -> str:
 
 
 def schema_ddl(table: str = DEFAULT_TABLE) -> list[str]:
-    t = _check_table(table)
-    return [
-        f"""
-        CREATE TABLE IF NOT EXISTS {t} (
-            id              BIGSERIAL PRIMARY KEY,
-            event_id        UUID        NOT NULL UNIQUE,
-            event_type      TEXT        NOT NULL CHECK (event_type <> ''),
-            signal_id       TEXT        NOT NULL CHECK (signal_id <> ''),
-            schema_version  INTEGER     NOT NULL,
-            occurred_at     TIMESTAMPTZ NOT NULL,
-            payload         JSONB       NOT NULL,
-            status          TEXT        NOT NULL DEFAULT 'pending'
-                            CHECK (status IN ('pending', 'published', 'failed')),
-            attempts        INTEGER     NOT NULL DEFAULT 0 CHECK (attempts >= 0),
-            next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-            locked_by       TEXT,
-            locked_until    TIMESTAMPTZ,
-            last_error      TEXT,
-            created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-            published_at    TIMESTAMPTZ,
-            failed_at       TIMESTAMPTZ,
-            kafka_topic     TEXT,
-            kafka_partition INTEGER,
-            kafka_offset    BIGINT
-        )
-        """,
-        f"CREATE INDEX IF NOT EXISTS {t}_pending_idx ON {t} (id) WHERE status = 'pending'",
-        f"CREATE INDEX IF NOT EXISTS {t}_pending_signal_idx "
-        f"ON {t} (signal_id, id) WHERE status = 'pending'",
-    ]
+    """Statements from ``provisioning/sql/001_outbox_events.sql``, with the table renamed if ``table`` isn't the default."""
+    return load_statements("001_outbox_events.sql", _check_table(table), default_table=DEFAULT_TABLE)
 
 
 def add_outbox_event(cursor: Cursor, envelope: EventEnvelope, table: str = DEFAULT_TABLE) -> bool:

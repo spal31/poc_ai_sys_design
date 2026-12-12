@@ -173,3 +173,33 @@ class OutboxSettings:
             backoff_max_seconds=_float(env, "OUTBOX_BACKOFF_MAX_SECONDS", cls.backoff_max_seconds),
             create_schema=_bool(env, "OUTBOX_CREATE_SCHEMA", cls.create_schema),
         )
+
+
+@dataclass(frozen=True)
+class IngestionSettings:
+    """Business-rule tuning for the ingestion pipeline (see ``services/``)."""
+
+    default_environment: str = "production"
+    max_future_skew_seconds: float = 300.0
+    max_resolved_age_seconds: float = 7 * 24 * 3600.0
+    max_payload_bytes: int = 1_048_576
+
+    def __post_init__(self) -> None:
+        if not self.default_environment.strip():
+            raise ValueError("default_environment must be non-empty")
+        _require_positive(
+            max_future_skew_seconds=self.max_future_skew_seconds,
+            max_resolved_age_seconds=self.max_resolved_age_seconds,
+            max_payload_bytes=self.max_payload_bytes,
+        )
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] = os.environ) -> IngestionSettings:
+        return cls(
+            default_environment=_str(env, "INGEST_DEFAULT_ENVIRONMENT", cls.default_environment),
+            max_future_skew_seconds=_float(env, "INGEST_MAX_FUTURE_SKEW_SECONDS", cls.max_future_skew_seconds),
+            max_resolved_age_seconds=_float(
+                env, "INGEST_MAX_RESOLVED_AGE_SECONDS", cls.max_resolved_age_seconds
+            ),
+            max_payload_bytes=_int(env, "INGEST_MAX_PAYLOAD_BYTES", cls.max_payload_bytes),
+        )

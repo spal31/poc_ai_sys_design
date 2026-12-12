@@ -11,7 +11,7 @@ Takes in alert payloads from monitoring sources and normalizes them into one can
 | `prometheus` | Alertmanager webhook v4 (batch of alerts) | `adapters/prometheus.py::PrometheusAdapter` |
 | `elasticsearch` | Kibana rule webhook connector, using the body template below | `adapters/elasticsearch.py::ElasticsearchAdapter` |
 
-Status: the normalization layer and the **transactional outbox** exist: Postgres `outbox_events` → Kafka `incident.signals`, see [Messaging](#messaging-transactional-outbox). Settings are in `core/config.py`. Nothing writes to the outbox yet. There is still no HTTP endpoint, dedup, or incident persistence. These scaffold files are still empty: `api/`, `core/dependencies.py`, `services/`, `repositories/{event,incident}_repository.py`, `main.py`, `Dockerfile`.
+Status: the normalization layer, the **transactional outbox** (Postgres `outbox_events` → Kafka `incident.signals`, see [Messaging](#messaging-transactional-outbox)), the **service layer** and the **HTTP API** exist, see [Service layer](#service-layer) and [HTTP API](#http-api). Settings are in `core/config.py`. Still empty scaffolds: `services/deduplication_service.py`, `repositories/event_repository.py`, `Dockerfile`. Alertmanager/Kibana aren't pointed at the webhook yet. The incident SQL has only been exercised through fakes: run the opt-in PostgreSQL test before relying on it.
 
 ## Commands
 
@@ -20,6 +20,7 @@ Run from this folder (`incident-ingestion/`):
 ```bash
 python -m pip install -r requirements-dev.txt   # pydantic, kafka-python, pg8000 + pytest
 python -m pytest -v                             # full suite (no network or containers needed)
+uvicorn main:create_app --factory --port 8000   # HTTP API (needs `docker compose up -d postgres`; creates the tables at startup)
 python -m pytest tests/test_prometheus_adapter.py::test_resolved_alert -v   # single test
 python -c "from adapters import get_adapter; print(get_adapter('prometheus').adapt(open('tests/fixtures/alertmanager_firing.json').read()))"
 
@@ -63,8 +64,87 @@ errors: AdapterError ← PayloadValidationError | UnknownSourceError
 | `messaging/events.py` | Broker-neutral contract: `EventEnvelope`, `OutboxRecord`, `PublishReceipt`, `EventPublisher` protocol, `TransientPublishError` / `PermanentPublishError` |
 | `messaging/kafka_producer.py` | `KafkaEventProducer` (the only module that imports `kafka`), `serialize_envelope`, `message_key`, `message_headers`, `producer_config` |
 | `messaging/outbox_publisher.py` | `OutboxPublisher` worker, `OutboxRepository` protocol, `backoff_delay`, `main()` |
-| `repositories/outbox_repository.py` | `PostgresOutboxRepository` (relay side), `add_outbox_event` (domain write side), `schema_ddl` |
+| `repositories/outbox_repository.py` | `PostgresOutboxRepository` (relay side), `add_outbox_event` (domain write side), `schema_ddl` (reads `provisioning/sql/`) |
+| `schemas/canonical.py` (v2) | adds `Priority` (P1-P4), `SignalType`, and the optional fields `priority`, `environment`, `resource`, `signal_type` |
+| `services/` | `ingestion_service.py` (orchestrator), `validation_service.py`, `normalization_service.py`, `enrichment_service.py`, `incident_service.py` (reads), `errors.py` |
+| `repositories/incident_repository.py` | `IncidentRepository` protocol, `PostgresIncidentRepository` (`save_batch` writes incidents + outbox in one transaction, `get`, `search`), `IncidentQuery` |
+| `api/webhook_routes.py`, `api/incident_routes.py`, `core/dependencies.py`, `main.py` | FastAPI routers, dependency providers (services on `app.state`), `create_app()` factory |
+| `provisioning/` | declarative SQL / Kafka files, loaders (`load_topics`, `load_consumer_groups`, `load_statements`) and `apply.py` |
 | `tests/` | pytest suites per adapter, canonical schema, registry, Kafka producer, outbox worker and outbox repository. `tests/fixtures/*.json` holds sample payloads |
+
+## Provisioning (tables, topics, consumer groups)
+
+Infrastructure is declared in files, not Python. `provisioning/__init__.py` only loads them.
+
+| File | Contents |
+|---|---|
+| `provisioning/sql/001_outbox_events.sql`, `002_incidents.sql` | tables and indexes, all `IF NOT EXISTS`. Applied in filename order. Add a new numbered file for a new table or change |
+| `provisioning/kafka/topics.json` | topics: name, partitions, replication factor, config |
+| `provisioning/kafka/consumer_groups.json` | consumer groups and the topics they read. Kafka creates groups on first join, so this is the registry of names, and loading fails if a group uses an undeclared topic |
+
+```bash
+python -m provisioning.apply            # sql + kafka (or `sql` / `kafka`); idempotent
+```
+
+`schema_ddl()` in both repositories now reads these SQL files, so the worker's and API's startup auto-create (`OUTBOX_CREATE_SCHEMA`, `INGEST_CREATE_SCHEMA`) and the apply script run the same statements. After running the apply script, set those two and `KAFKA_CREATE_TOPIC` to `false`. Existing topics are never altered (partition count and config changes need a manual step). The worker's topic auto-create still takes its shape from `KAFKA_TOPIC_*` env vars, and a test keeps those defaults in step with `topics.json`.
+
+## Service layer
+
+```
+IngestionService.ingest(source, payload)                       services/ingestion_service.py (orchestration only)
+  1. normalize_source(source)          alias-folds "alertmanager"/"kibana"/... ; unknown → UnknownSourceError
+  2. adapter = get_adapter(source)     injected clock
+  3. adapter.adapt(payload)            → list[CanonicalIncident]   (PayloadValidationError)
+  4. ValidationService.validate        business rules, all violations at once   (BusinessValidationError)
+  5. NormalizationService.normalize    priority, resource, signal type, trimmed names, UTC
+  6. EnrichmentService.enrich          environment, team / runbook from an injected service catalog
+  7. IncidentRepository.save_batch     incidents + outbox events, ONE transaction   (PersistenceError)
+```
+
+Only `AdapterError` and `IngestionError` subclasses escape. Error messages never contain payload values (RULES §4.2). A batch is all-or-nothing: one invalid alert rejects the whole payload and nothing is stored.
+
+**Validation rules** (`ValidationService`; "now" is the incident's `received_at`, stamped by the injected clock):
+
+| Code | Rule |
+|---|---|
+| `empty_payload` | the payload produced no incidents |
+| `missing_service` | `service` is blank (Prometheus: label `service`, else `job`; Kibana: tag `service:`) |
+| `invalid_environment` / `missing_environment` | an `environment`/`env` label must be a known environment (aliases below). With no label, `INGEST_DEFAULT_ENVIRONMENT` is used and must itself be valid |
+| `unsupported_severity` | severity must map to critical, high, warning or info. Unrecognised or absent labels become `unknown` and are rejected |
+| `missing_source_event_id` | `source_alert_id` is blank |
+| `future_timestamp` | `started_at` / `ended_at` is more than `INGEST_MAX_FUTURE_SKEW_SECONDS` (300) after `received_at` |
+| `stale_event` | a **resolved** incident whose `ended_at` is older than `INGEST_MAX_RESOLVED_AGE_SECONDS` (7 d). Firing alerts are never stale, because Alertmanager re-sends long-running alerts with their original `startsAt` |
+| `insufficient_evidence` | none of: a description, a non-empty annotation, a generator URL |
+
+**Normalization rules** (`NormalizationService`, pure):
+
+| Attribute | Rule |
+|---|---|
+| `priority` | `critical`→P1, `high` (aliases `error`, `major`, `sev2`, `p2`)→P2, `warning`→P3, `info`→P4. `unknown` has no priority (rejected earlier) |
+| `source` | `prometheus`/`alertmanager`→`prometheus`, `elasticsearch`/`elastic`/`kibana`→`elasticsearch` (case-insensitive) |
+| timestamps | UTC. JSON output is ISO-8601 with a `Z` suffix |
+| `service`, `team` | whitespace collapsed, lower-cased |
+| `alert_name`, `title` | whitespace collapsed, case kept |
+| `resource` | first non-blank label of `resource`, `pod`, `instance`, `host`, `hostname`, `node`, `container`. Lower-cased, scheme dropped, port kept |
+| `signal_type` | label `signal_type`/`type` folded to `metric|log|trace|event`, else the source default (Prometheus `metric`, Kibana `log`) |
+| `environment` (enrichment) | `prod`/`prd`/`live`→`production`, `stage`/`stg`→`staging`, `dev`→`development`, `qa`/`testing`→`test`. Falls back to `INGEST_DEFAULT_ENVIRONMENT` (`production`). Enrichment never overwrites a team or runbook the source supplied |
+
+**Idempotency.** The outbox `event_id` is a UUIDv5 of `incident_id | status | event time`, so a webhook retry or an Alertmanager repeat of the same notification is a `duplicate` and writes nothing. Firing and resolved notifications get different ids. A `resolved` incident row is final (later notifications are `unchanged`), and the first-seen `started_at` is kept. Two firing notifications of one episode with different content (e.g. a severity change) share an `event_id`, so the second is dropped.
+
+**Settings** (`IngestionSettings`): `INGEST_DEFAULT_ENVIRONMENT` (`production`), `INGEST_MAX_FUTURE_SKEW_SECONDS` (`300`), `INGEST_MAX_RESOLVED_AGE_SECONDS` (`604800`), `INGEST_MAX_PAYLOAD_BYTES` (`1048576`), `INGEST_CREATE_SCHEMA` (`true`, creates the `incidents` table at startup. The `outbox_events` table is created by the outbox worker, so start that first or the first webhook fails with 503).
+
+## HTTP API
+
+| Endpoint | Success | Errors |
+|---|---|---|
+| `POST /api/v1/ingestion/webhooks/{source}` (`prometheus`, `elasticsearch`, plus aliases) | **202** `{"source","accepted":n,"incidents":[{"incident_id","outcome"}]}`. `outcome` is `created`, `updated`, `unchanged` or `duplicate` | **400** `invalid_payload` (bad JSON or schema, `errors[]` with `loc`/`msg`/`type`), **404** `unsupported_source`, **413** `payload_too_large`, **422** `business_validation_failed` (`violations[]` with `index`/`field`/`code`/`message`), **503** `storage_unavailable` (nothing stored, safe to retry) |
+| `GET /api/v1/incidents/{incident_id}` | **200** a `CanonicalIncident` | **404**, **503** |
+| `GET /api/v1/incidents` | **200** `{"items":[...],"total","limit","offset"}`, newest `started_at` first | **422** bad parameter, **503** |
+| `GET /healthz` | **200** | |
+
+List filters: `status`, `severity`, `priority`, `service`, `team`, `environment`, `source`, `started_after`, `started_before` (timezone-aware ISO-8601), `q` (substring of alert name or title), `limit` (1-200, default 50), `offset`. There is no authentication yet: put the service behind a trusted network or proxy.
+
+The HTTP layer only translates errors to status codes. All rules live in `services/`.
 
 ## Messaging (transactional outbox)
 
@@ -112,7 +192,7 @@ domain transaction (future services/)            outbox worker (python -m messag
 | `OUTBOX_CREATE_SCHEMA` | `true` | run `CREATE TABLE IF NOT EXISTS` at startup |
 | `LOG_LEVEL` | `INFO` | |
 
-**Producing events from domain code** (once `services/` exists):
+**Producing events from domain code** (`PostgresIncidentRepository.save_batch` does this for ingestion):
 
 ```python
 envelope = EventEnvelope(event_id=uuid4(), event_type="signal.received", signal_id=signal_id,
@@ -131,7 +211,7 @@ Never publish to Kafka directly from request handlers. Generate `event_id` once,
 
 ### Canonical fields (schema version 1)
 
-`schema_version`, `incident_id` (sha256 of `source:source_alert_id@episode`, 32 hex chars. It stays the same across firing and resolved within one episode, and a re-fire gets a new id), `source`, `source_alert_id`, `alert_name`, `title`, `description`, `severity` (`critical|high|warning|info|unknown`), `status` (`firing|resolved`), `service`, `team`, `started_at`, `ended_at` (resolved only), `runbook_url`, `labels`, `annotations`, `generator_url`, `received_at`. All datetimes are UTC.
+`schema_version` (now `"2"`), `incident_id` (sha256 of `source:source_alert_id@episode`, 32 hex chars. It stays the same across firing and resolved within one episode, and a re-fire gets a new id), `source`, `source_alert_id`, `alert_name`, `title`, `description`, `severity` (`critical|high|warning|info|unknown`), `priority` (`P1..P4`, set by normalization), `status` (`firing|resolved`), `service`, `team`, `environment`, `resource`, `signal_type` (`metric|log|trace|event`; these three are set by normalization/enrichment), `started_at`, `ended_at` (resolved only), `runbook_url`, `labels`, `annotations`, `generator_url`, `received_at`. All datetimes are UTC.
 
 ### Source mapping
 
@@ -150,6 +230,8 @@ Never publish to Kafka directly from request handlers. Generate `event_id` once,
 | `labels` | alert labels | `key:value` tags (key lowercased, split on the first colon, last duplicate wins) plus `rule_id`, `rule_name`, `rule_type`, `alert_id`, `action_group`, which take precedence over tags |
 
 ## Wiring the sources (not done yet)
+
+Point both sources at `POST http://<host>:8000/api/v1/ingestion/webhooks/prometheus` (or `/elasticsearch`).
 
 - **Alertmanager:** add a `webhook_configs` entry to `../infra/alertmanager/alertmanager.yml` (a commented example is already there) with `send_resolved: true`. Don't set `max_alerts`: truncated batches (`truncatedAlerts > 0`) are rejected.
 - **Kibana:** create a Webhook connector (POST, `Content-Type: application/json`) and use this body for both the active and recovered actions. Add `service:`, `team:`, `severity:` and `runbook:` tags to the rule:
