@@ -9,7 +9,7 @@ set -euo pipefail
 
 KIBANA_URL="${KIBANA_URL:-http://localhost:5601}"
 INGEST_URL="${INGEST_URL:-http://host.docker.internal:8000/api/v1/ingestion/webhooks/elasticsearch}"
-CONNECTOR_ID="incident-ingestion-webhook"
+CONNECTOR_ID="5d2f0c1e-7b1a-4c53-9a1e-1c0d5e7b9a42"   # must be a UUID (encrypted saved object)
 
 curl -sS -X POST "$KIBANA_URL/api/actions/connector/$CONNECTOR_ID" \
   -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
