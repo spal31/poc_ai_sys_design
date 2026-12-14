@@ -191,7 +191,8 @@ docker compose exec kafka //opt/kafka/bin/kafka-console-consumer.sh \
 
 ```bash
 docker compose restart alertmanager
-bash infra/kibana/create_webhook_connector.sh        # fixed id incident-ingestion-webhook; re-running returns 409
+curl -X POST "localhost:9200/_license/start_trial?acknowledge=true"   # the Webhook connector needs a trial/paid license (Basic returns 403); 30 days, local dev only
+bash infra/kibana/create_webhook_connector.sh        # fixed UUID id; re-running returns 409
 ```
 
 **3. Start live mode** (terminal 4, from `incident-simulator/`). A shorter healthy period speeds up the first incident:

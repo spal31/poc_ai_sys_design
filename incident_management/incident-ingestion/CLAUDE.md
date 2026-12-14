@@ -234,7 +234,7 @@ Never publish to Kafka directly from request handlers. Generate `event_id` once,
 Both sources post to `POST http://<host>:8000/api/v1/ingestion/webhooks/prometheus` (or `/elasticsearch`).
 
 - **Alertmanager:** done. `../infra/alertmanager/alertmanager.yml` has a `webhook_configs` entry with `send_resolved: true`. Don't set `max_alerts`: truncated batches (`truncatedAlerts > 0`) are rejected.
-- **Kibana:** the `kibana` service is in `../docker-compose.yml`. Run `bash ../infra/kibana/create_webhook_connector.sh` to create the connector (fixed id `incident-ingestion-webhook`). Rule actions are still added by hand per rule, using the body below (also in `../infra/kibana/webhook_body.json`) for both the active and recovered actions. Add `service:`, `team:`, `severity:` and `runbook:` tags to the rule:
+- **Kibana:** the `kibana` service is in `../docker-compose.yml`. Run `bash ../infra/kibana/create_webhook_connector.sh` to create the connector (fixed UUID id; the Webhook connector is disabled on the Basic license, so first run `curl -X POST "localhost:9200/_license/start_trial?acknowledge=true"` for a 30-day trial). Rule actions are still added by hand per rule, using the body below (also in `../infra/kibana/webhook_body.json`) for both the active and recovered actions. Add `service:`, `team:`, `severity:` and `runbook:` tags to the rule:
 
 ```json
 {
