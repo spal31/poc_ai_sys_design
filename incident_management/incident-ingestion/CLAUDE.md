@@ -11,7 +11,7 @@ Takes in alert payloads from monitoring sources and normalizes them into one can
 | `prometheus` | Alertmanager webhook v4 (batch of alerts) | `adapters/prometheus.py::PrometheusAdapter` |
 | `elasticsearch` | Kibana rule webhook connector, using the body template below | `adapters/elasticsearch.py::ElasticsearchAdapter` |
 
-Status: the normalization layer, the **transactional outbox** (Postgres `outbox_events` → Kafka `incident.signals`, see [Messaging](#messaging-transactional-outbox)), the **service layer** and the **HTTP API** exist, see [Service layer](#service-layer) and [HTTP API](#http-api). Settings are in `core/config.py`. Still empty scaffolds: `services/deduplication_service.py`, `repositories/event_repository.py`, `Dockerfile`. Alertmanager/Kibana aren't pointed at the webhook yet. The incident SQL has only been exercised through fakes: run the opt-in PostgreSQL test before relying on it.
+Status: the normalization layer, the **transactional outbox** (Postgres `outbox_events` → Kafka `incident.signals`, see [Messaging](#messaging-transactional-outbox)), the **service layer** and the **HTTP API** exist, see [Service layer](#service-layer) and [HTTP API](#http-api). Settings are in `core/config.py`. Still empty scaffolds: `services/deduplication_service.py`, `repositories/event_repository.py`, `Dockerfile`. Alertmanager is pointed at the webhook. Kibana has a connector script, but rules still need an action added by hand. The incident SQL has only been exercised through fakes: run the opt-in PostgreSQL test before relying on it.
 
 ## Commands
 
@@ -229,12 +229,12 @@ Never publish to Kafka directly from request handlers. Generate `event_id` once,
 | `runbook_url` | annotation `runbook_url` / `runbook` | tag `runbook:<x>` |
 | `labels` | alert labels | `key:value` tags (key lowercased, split on the first colon, last duplicate wins) plus `rule_id`, `rule_name`, `rule_type`, `alert_id`, `action_group`, which take precedence over tags |
 
-## Wiring the sources (not done yet)
+## Wiring the sources
 
-Point both sources at `POST http://<host>:8000/api/v1/ingestion/webhooks/prometheus` (or `/elasticsearch`).
+Both sources post to `POST http://<host>:8000/api/v1/ingestion/webhooks/prometheus` (or `/elasticsearch`).
 
-- **Alertmanager:** add a `webhook_configs` entry to `../infra/alertmanager/alertmanager.yml` (a commented example is already there) with `send_resolved: true`. Don't set `max_alerts`: truncated batches (`truncatedAlerts > 0`) are rejected.
-- **Kibana:** create a Webhook connector (POST, `Content-Type: application/json`) and use this body for both the active and recovered actions. Add `service:`, `team:`, `severity:` and `runbook:` tags to the rule:
+- **Alertmanager:** done. `../infra/alertmanager/alertmanager.yml` has a `webhook_configs` entry with `send_resolved: true`. Don't set `max_alerts`: truncated batches (`truncatedAlerts > 0`) are rejected.
+- **Kibana:** the `kibana` service is in `../docker-compose.yml`. Run `bash ../infra/kibana/create_webhook_connector.sh` to create the connector (fixed id `incident-ingestion-webhook`). Rule actions are still added by hand per rule, using the body below (also in `../infra/kibana/webhook_body.json`) for both the active and recovered actions. Add `service:`, `team:`, `severity:` and `runbook:` tags to the rule:
 
 ```json
 {
@@ -246,7 +246,7 @@ Point both sources at `POST http://<host>:8000/api/v1/ingestion/webhooks/prometh
 }
 ```
 
-Mustache renders `{{rule.tags}}` as a comma-joined string, so `rule.tags` accepts either a JSON list or a comma-separated string. Tag values therefore can't contain commas. `flapping` is quoted so the body stays valid JSON if the variable renders empty. This template hasn't been tested against a live Kibana yet. Kibana isn't currently in `../docker-compose.yml`. Add it back before wiring this up.
+Mustache renders `{{rule.tags}}` as a comma-joined string, so `rule.tags` accepts either a JSON list or a comma-separated string. Tag values therefore can't contain commas. `flapping` is quoted so the body stays valid JSON if the variable renders empty. This template and the connector script haven't been tested against a live Kibana yet.
 
 ## Adding a new adapter
 

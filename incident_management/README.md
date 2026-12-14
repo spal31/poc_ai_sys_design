@@ -175,7 +175,55 @@ docker compose exec kafka //opt/kafka/bin/kafka-console-consumer.sh \
 
 Status codes: `202` accepted, `400` malformed payload, `404` unknown source, `413` body too large, `422` business-rule violation (the body lists every rule code), `503` storage down (nothing stored, safe to retry).
 
-**Optional: let Alertmanager call the service.** Add the `webhook_configs` example from the comment in `infra/alertmanager/alertmanager.yml`, but use `url: http://host.docker.internal:8000/api/v1/ingestion/webhooks/prometheus` and `send_resolved: true`, then restart Alertmanager and run the simulator in live mode (see above).
+### End-to-end: simulated incidents → Kafka
+
+Alertmanager already forwards to the API (`infra/alertmanager/alertmanager.yml`), and `docker-compose.yml` includes Kibana. This flow sends the live-mode DB pool and Redis memory incidents from both sources into `incident.signals`. Start everything with `docker compose up -d` (not just `postgres kafka`) and complete steps 3–5 above first (terminals 1 and 2 stay running).
+
+**1. Open a consumer** (terminal 3) that prints keys and headers:
+
+```bash
+docker compose exec kafka //opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic incident.signals --from-beginning \
+  --property print.key=true --property print.headers=true
+```
+
+**2. Restart Alertmanager and create the Kibana connector.** Wait until `curl -s localhost:5601/api/status` reports `available` (1-2 minutes).
+
+```bash
+docker compose restart alertmanager
+bash infra/kibana/create_webhook_connector.sh        # fixed id incident-ingestion-webhook; re-running returns 409
+```
+
+**3. Start live mode** (terminal 4, from `incident-simulator/`). A shorter healthy period speeds up the first incident:
+
+```bash
+python -m simulator --live --scenario all --healthy-seconds 30 --incident-seconds 60
+```
+
+**4. Create the Kibana data view and rules** (once logs exist, after about a minute). Prometheus alerts need no setup, so skip this step if you only want that source.
+
+- Stack Management → Data Views: index pattern `logs-payments-live*`, time field `timestamp`.
+- Stack Management → Rules → Create rule → *Elasticsearch query*, one rule per scenario. Both use data view `logs-payments-live`, query type KQL, condition count above `0` over the last 1 minute, checked every 1 minute, and tags `service:payment-service`, `severity:critical`, `team:payments`:
+
+| Rule name | KQL query |
+|---|---|
+| `DbPoolExhaustedLogs` | `service:"payment-service" and level:"ERROR" and message:"Unable to acquire database connection"` |
+| `RedisOomLogs` | `service:"payment-service" and component:"redis-cache" and error:"OOM command not allowed"` |
+
+- On each rule add two actions using the `incident-ingestion` connector, one for **Query matched** and one for **Recovered**, both with the body from [`infra/kibana/webhook_body.json`](infra/kibana/webhook_body.json). Check each query in Discover during an incident window first.
+
+**5. Verify.** Allow 3-5 minutes for both scenarios to fire and resolve. Prometheus alerts arrive in about 15-25 s per incident, and Kibana rules on their 1-minute check.
+
+```bash
+curl "http://localhost:8000/api/v1/incidents?source=prometheus"
+curl "http://localhost:8000/api/v1/incidents?source=elasticsearch"
+docker compose exec postgres psql -U incident -d incidents -c \
+  "select payload->>'source' as source, payload->>'alert_name' as alert, payload->>'status' as inc_status, status, kafka_partition, kafka_offset from outbox_events order by created_at;"
+```
+
+Every outbox row should be `published` with a partition and offset, and terminal 3 should show one message per notification. Firing and resolved messages for the same alert share the key (`signal_id`). Expect `priority: P1` and `environment: production`, with `signal_type` `metric` for Prometheus and `log` for Kibana. A Kibana incident's `started_at` equals its `ended_at` when resolved, because Kibana sends no start time. To see only Kibana messages, pipe the consumer through `grep '"source":"elasticsearch"'`.
+
+If Kibana alerts are rejected, see the `422` row in Troubleshooting (a rule is missing its `service:` or `severity:` tag). The connector script and body template haven't been tested against a live Kibana. An action error shows under the rule's History tab.
 
 **Configuration.** Everything has a local default matching `docker-compose.yml`. Put overrides, and any real `POSTGRES_PASSWORD`, in the shell environment or a gitignored `.env`. Useful variables: `INGEST_DEFAULT_ENVIRONMENT` (default `production`), `INGEST_MAX_RESOLVED_AGE_SECONDS`, `POSTGRES_*`, `KAFKA_BOOTSTRAP_SERVERS`, `OUTBOX_*`. Once `provisioning.apply` has run, set `INGEST_CREATE_SCHEMA=false`, `OUTBOX_CREATE_SCHEMA=false` and `KAFKA_CREATE_TOPIC=false`.
 
@@ -184,7 +232,9 @@ Status codes: `202` accepted, `400` malformed payload, `404` unknown source, `41
 | Symptom | Cause |
 |---|---|
 | Webhook returns `503 storage_unavailable` | PostgreSQL isn't up, or the `outbox_events` table doesn't exist yet. Run step 3 |
-| Webhook returns `422` | A business rule failed. Read `violations[].code` (for example `unsupported_severity`, `missing_service`) |
+| Webhook returns `422` | A business rule failed. Read `violations[].code` (for example `unsupported_severity`, `missing_service`). For Kibana, the rule needs `service:` and `severity:` tags |
+| Alertmanager logs show connection refused | The API isn't running on port 8000, or Alertmanager wasn't restarted after the config change |
+| Kibana rule action fails | Kibana can't reach `host.docker.internal:8000`, or the action isn't attached to both the Query matched and Recovered groups |
 | Events stay in `outbox_events` with `status='pending'` | The worker (step 4) isn't running, or Kafka is unreachable. The worker logs the retry |
 | `docker compose exec` path errors on Windows | Keep the leading `//` in `//opt/kafka/...` (Git Bash path conversion) |
 
