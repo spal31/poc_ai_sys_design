@@ -1,9 +1,21 @@
 {
   "permissions": {
-    "allow": [],
+    "defaultMode": "default",
     "deny": [
       "Read(./.env)",
-      "Read(./.env.*)"
+      "Read(./.env.*)",
+      "Read(./secrets/**)"
+    ],
+    "ask": [
+      "Bash(git push *)",
+      "Bash(docker compose down *)",
+      "Bash(pip install *)"
+    ],
+    "allow": [
+      "Bash(git status)",
+      "Bash(git diff *)",
+      "Bash(ruff check *)",
+      "Bash(pytest *)"
     ]
   }
 }
