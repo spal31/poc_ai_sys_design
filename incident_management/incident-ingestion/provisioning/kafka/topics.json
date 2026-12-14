@@ -1,0 +1,11 @@
+{
+  "topics": [
+    {
+      "name": "incident.signals",
+      "partitions": 3,
+      "replication_factor": 1,
+      "config": {},
+      "description": "Normalized incident signals from the outbox relay. Key = signal_id; consumers dedupe on event_id."
+    }
+  ]
+}

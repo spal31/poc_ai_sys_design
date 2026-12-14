@@ -50,6 +50,13 @@ These rules are mandatory for all code in `schemas/` and `adapters/` (§1–7) a
 
 1. Never read `../incident-simulator/**/ground_truth.json`. It is eval's answer key.
 2. Transport (HTTP webhook), deduplication, persistence and publishing are separate layers (the `api/`, `services/`, `repositories/` and `messaging/` scaffold) that call `get_adapter(source).adapt(payload)`. They must not reach into adapter internals.
+3. `api/` only parses HTTP and maps exceptions to status codes. `services/` holds every business rule and does no HTTP or SQL. `ingestion_service.py` orchestrates and implements no rule itself. Services take collaborators (repository, clock, adapter factory) by injection, and tests use fakes.
+4. Service and API error bodies carry field paths and rule codes, never payload values (§4.2 applies there too).
+5. Canonical schema v2 added `priority`, `environment`, `resource`, `signal_type` (all optional, default `None`) for the normalization/enrichment services. Adapters leave them `None`.
+
+## 8a. Provisioning
+
+Tables, topics and consumer groups are declared under `provisioning/` (SQL and JSON files) and never inlined in Python. Every SQL statement is idempotent. Schema changes go in a new numbered SQL file or an `IF NOT EXISTS`-safe edit, and a table's DDL is read only through `schema_ddl()`.
 
 ## 8. Messaging (transactional outbox)
 

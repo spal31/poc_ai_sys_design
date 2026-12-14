@@ -1,0 +1,9 @@
+{
+  "consumer_groups": [
+    {
+      "group_id": "incident-agents-triage",
+      "topics": ["incident.signals"],
+      "description": "incident-agents triage/RCA consumers (not implemented yet). Dedupe on the event_id header."
+    }
+  ]
+}

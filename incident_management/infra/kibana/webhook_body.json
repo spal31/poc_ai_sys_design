@@ -1,0 +1,7 @@
+{
+  "rule": {"id": "{{rule.id}}", "name": "{{rule.name}}", "type": "{{rule.type}}", "tags": "{{rule.tags}}", "url": "{{rule.url}}"},
+  "alert": {"id": "{{alert.id}}", "uuid": "{{alert.uuid}}", "action_group": "{{alert.actionGroup}}", "flapping": "{{alert.flapping}}"},
+  "context": {"title": "{{context.title}}", "message": "{{context.message}}", "value": "{{context.value}}", "conditions": "{{context.conditions}}"},
+  "date": "{{date}}",
+  "kibana_base_url": "{{kibanaBaseUrl}}"
+}
