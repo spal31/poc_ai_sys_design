@@ -44,6 +44,55 @@ Intended flow: `incident-simulator` produces telemetry (`metrics.prom` / `metric
 
 `ground_truth.json` is an answer key. It must never be fed to agents. Only eval may read it.
 
+## Pre-Commit Review Policy
+
+Before creating any Git commit containing application code changes, follow this mandatory review process.
+
+### Step 1: Inspect changes
+- Run `git status`.
+- Inspect staged and unstaged diffs.
+- Identify affected components and applicable project rules.
+
+### Step 2: Specialist reviews
+Invoke the following sub-agents when application code is affected:
+
+- `architecture-reviewer`
+- `security-reviewer`
+- `test-engineer`
+- `performance-reviewer`
+- `code-quality-reviewer`
+- `documentation-reviewer`
+
+For documentation-only changes, use the documentation reviewer as appropriate.
+
+### Step 3: Automated validation
+Invoke the `pre-commit-validation` skill.
+
+Run the configured:
+- Ruff formatting and lint checks
+- Pyright or configured type checker
+- Relevant pytest suites
+- Security and dependency checks
+- Agent evaluation tests when agent behavior changes
+
+### Step 4: Commit decision
+
+Do not commit when:
+- A critical or high-severity security issue remains unresolved.
+- A required test fails.
+- Unauthorized tool execution or remediation is possible.
+- A critical architecture or contract violation remains unresolved.
+- Required type or lint checks fail.
+
+Report medium and low-severity findings separately.
+
+### Step 5: Human approval
+Provide a consolidated review report and wait for explicit user approval before committing.
+
+Never automatically commit or push without user authorization.
+
+The review must be based on the actual Git diff and observed test results. Never fabricate successful checks.
+
 ## Claude Code project config
 
 - `.claude/rules/` — topic-specific rules (e.g. `testing.md`).
