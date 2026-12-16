@@ -100,13 +100,13 @@ These apply to all components. `incident-ingestion/RULES.md` is stricter for its
 - Redis (when used): documented key naming, a TTL on every cache or temporary key, no unbounded keys or collections, handled timeouts and connection errors, explicit invalidation.
 - Redis is a cache or working state, never the source of truth for durable incident records. PostgreSQL is.
 
-## 13. LangGraph and agents (applies once `incident-agents/` lands)
+## 13. LangGraph and agents
 
 - Typed state schema. One responsibility per node. Pydantic contracts for node input and output. Explicit state updates and no mutation of shared state.
 - Keep routing separate from business logic. Define retry, timeout and failure policies per node. Make checkpointing and recovery explicit.
 - Agent conclusions carry evidence references (log lines, metrics, config paths).
 - Investigation agents cannot invoke remediation. Remediation is a separate, approval-gated path (security.md rules 9–10).
-- All external tool calls go through a single tool gateway where arguments are validated and calls audited. The gateway doesn't exist yet and must be built before agents call tools.
+- All external tool calls go through a single tool gateway where arguments are validated and calls audited. The gateway is implemented in `incident-agents/tool_platform/gateway`; agents must call tools only through it.
 - Isolate model- and provider-specific code behind an abstraction.
 
 ## 14. Configuration

@@ -6,7 +6,7 @@ paths:
 
 # Orchestration Rules
 
-The orchestrator coordinates the agents. It consumes incident signals, runs the agent workflow for each incident, gates remediation behind approval, and records the outcome. Single-agent behavior is in [agents.md](agents.md), security in [security.md](security.md), general Python in [python-standards.md](python-standards.md). Nothing under `incident-agents/` exists yet, so these rules shape the first implementation.
+The orchestrator coordinates the agents. It consumes incident signals, runs the agent workflow for each incident, gates remediation behind approval, and records the outcome. Single-agent behavior is in [agents.md](agents.md), security in [security.md](security.md), general Python in [python-standards.md](python-standards.md). The deterministic platform layer (guardrails, Tool Gateway, memory, context engine) exists under `incident-agents/`. The orchestrator and the LangGraph graph do not exist yet, so these rules shape them.
 
 ## 1. Role of the orchestrator
 
