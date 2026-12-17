@@ -26,3 +26,4 @@ class ToolDeps:
     evidence: EvidenceStore
     clock: Callable[[], datetime]
     environments: tuple[str, ...] = ("simulator",)
+    max_output_chars: int = 20_000  # the gateway's output cap; tools that can truncate stay under it

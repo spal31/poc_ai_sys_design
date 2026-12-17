@@ -21,6 +21,7 @@ from tool_platform.tools.base import (
 from tool_platform.tools.deps import ToolDeps
 
 MAX_MESSAGE_CHARS = 400
+OUTPUT_BUDGET_RATIO = 0.8  # headroom for the envelope and redaction
 
 
 class SearchLogsInput(ToolInput):
@@ -75,6 +76,10 @@ def register_logs_tools(registry: ToolRegistry, deps: ToolDeps) -> None:
         )
         entries: list[LogEntry] = []
         evidence: list[UntrustedEvidence] = []
+        # Each entry is serialised twice (entry + evidence). Stop before the gateway's output cap
+        # would reject the whole call, and report the cut as `truncated` instead of an error.
+        budget = int(deps.max_output_chars * OUTPUT_BUDGET_RATIO)
+        used = 0
         for record in records:
             message = record.message[:MAX_MESSAGE_CHARS]
             item = evidence_for(
@@ -85,17 +90,19 @@ def register_logs_tools(registry: ToolRegistry, deps: ToolDeps) -> None:
                 timestamp=record.timestamp,
                 key_parts=(record.timestamp.isoformat(), record.service, record.message),
             )
-            evidence.append(item)
-            entries.append(
-                LogEntry(
-                    evidence_id=item.evidence_id,
-                    timestamp=record.timestamp,
-                    service=record.service,
-                    level=record.level,
-                    message=message,
-                    details=record.details,
-                )
+            entry = LogEntry(
+                evidence_id=item.evidence_id,
+                timestamp=record.timestamp,
+                service=record.service,
+                level=record.level,
+                message=message,
+                details=record.details,
             )
+            used += len(entry.model_dump_json()) + len(item.model_dump_json())
+            if entries and used > budget:
+                break
+            evidence.append(item)
+            entries.append(entry)
         return SearchLogsOutput(
             entries=entries,
             total_matches=total,

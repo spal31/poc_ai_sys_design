@@ -171,6 +171,7 @@ def build_platform(
         evidence=evidence,
         clock=clock,
         environments=(settings.environment,),
+        max_output_chars=settings.max_tool_output_chars,
     )
     registry = build_registry(deps)
     policy = ToolPolicyEngine()

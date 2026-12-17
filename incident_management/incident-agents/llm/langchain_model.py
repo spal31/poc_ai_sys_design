@@ -17,10 +17,25 @@ from observability import NOOP_TRACER, Tracer
 
 ANSWER_TOOL = "submit_final_answer"
 MAX_FORMAT_NUDGES = 2
+MAX_ANSWER_REPAIRS = 2
+MAX_FEEDBACK_ERRORS = 5
 _FORMAT_REMINDER = (
     "Your last reply contained no tool call, so it was discarded. Reply only by calling a tool. "
     f"When you have enough evidence, call {ANSWER_TOOL} with your structured answer."
 )
+
+def _validation_feedback(err: ValidationError) -> str:
+    """Rule violations of a rejected answer: field paths and messages only, no submitted values."""
+    problems = [
+        f"{'.'.join(str(part) for part in e['loc'])}: {e['msg']}"
+        for e in err.errors(include_url=False, include_context=False, include_input=False)[:MAX_FEEDBACK_ERRORS]
+    ]
+    return (
+        f"{ANSWER_TOOL} was rejected: " + "; ".join(problems) + f". Call {ANSWER_TOOL} again with a corrected answer. "
+        "Every finding needs at least one evidence id that a tool result returned. "
+        "If no tool returned evidence, lower your confidence and cite what was returned."
+    )
+
 
 _TRANSIENT_STATUS = frozenset({408, 409, 429})
 _TRANSIENT_NAMES = frozenset({
@@ -97,12 +112,13 @@ class LangChainReasoningModel:
         evidence: set[str] = set()
         calls = 0
         nudges = 0
+        repairs = 0
         injection = False
 
         for step in range(1, max_steps + 1):
             # The last step, and any step after a prose reply, must be the answer: a model that
             # keeps calling tools or writing prose would otherwise end with no answer at all.
-            if step == max_steps or nudges > 0:
+            if step == max_steps or nudges > 0 or repairs > 0:
                 if forced is None:
                     forced = self._chat_model.bind_tools(all_tools, tool_choice=ANSWER_TOOL)
                 reply = await self._generate(forced, messages, step, prompt_ref)
@@ -123,7 +139,13 @@ class LangChainReasoningModel:
                     try:
                         output = output_model.model_validate(call["args"])
                     except ValidationError as err:
-                        raise ModelOutputError("invalid_structured_output") from err
+                        # Give the model the validation errors (paths and rules only, never
+                        # the submitted values) and let it correct the answer, a bounded number of times.
+                        repairs += 1
+                        if repairs > MAX_ANSWER_REPAIRS:
+                            raise ModelOutputError("invalid_structured_output") from err
+                        messages.append(ToolMessage(content=_validation_feedback(err), tool_call_id=call["id"]))
+                        continue
                     return ModelRun(
                         output=output,
                         evidence_ids=frozenset(evidence),

@@ -30,6 +30,11 @@ class GatewayTool:
         self._context = context
 
     async def ainvoke(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        # The incident is fixed by trusted code. A model that echoes the id (and sometimes
+        # garbles it) must not decide scope, so the bound id replaces whatever it sent. The
+        # gateway still validates the call and enforces scope on direct callers.
+        if "incident_id" in self.args_schema.model_fields:
+            arguments = {**arguments, "incident_id": self._context.incident_id}
         result = await self._gateway.execute(self.name, arguments, self._context)
         return result.model_dump(mode="json")
 

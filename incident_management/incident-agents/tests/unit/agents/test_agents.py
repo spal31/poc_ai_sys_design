@@ -78,7 +78,7 @@ def test_tool_loop_never_executes_an_undiscovered_tool(opened: Platform) -> None
 
 @pytest.mark.parametrize("replies,code", [
     ([AIMessage(content="plain text")] * 3, "no_structured_answer"),
-    ([tool_call("submit_final_answer", {"wrong": 1})], "invalid_structured_output"),
+    ([tool_call("submit_final_answer", {"wrong": 1}, str(i)) for i in range(3)], "invalid_structured_output"),
     ([tool_call("nope", {}, str(i)) for i in range(3)], "step_limit_exceeded"),
 ])
 def test_tool_loop_failures_are_typed(replies: list[AIMessage], code: str) -> None:
@@ -86,6 +86,48 @@ def test_tool_loop_failures_are_typed(replies: list[AIMessage], code: str) -> No
     with pytest.raises(ModelOutputError) as err:
         run(model.run(system_prompt="s", user_prompt="u", tools=[], output_model=Answer, max_steps=3))
     assert err.value.code == code
+
+
+def test_rejected_answer_is_repaired_with_value_free_feedback() -> None:
+    secret = "sk-ABCDEF1234567890"
+    chat = RecordingChat(
+        tool_call("submit_final_answer", {"text": 5, "extra": secret}, "a"),
+        tool_call("submit_final_answer", {"text": "fixed"}, "b"))
+    result = run(LangChainReasoningModel(chat).run(
+        system_prompt="s", user_prompt="u", tools=[], output_model=Answer, max_steps=4))
+    assert result.output.text == "fixed"
+    feedback = chat.seen[1][-1]
+    assert feedback.type == "tool" and feedback.tool_call_id == "a" and "text" in feedback.content
+    assert secret not in feedback.content
+    assert chat.bind_kwargs[-1] == {"tool_choice": "submit_final_answer"}  # repair step is forced
+
+
+def test_findings_with_too_many_citations_are_capped_not_rejected() -> None:
+    from agents.outputs import FindingDraft, MAX_CITATIONS
+
+    refs = [f"LOG-{i:04d}" for i in range(38)] + ["LOG-0000"]
+    draft = FindingDraft(category="logs", observation="pool exhausted", evidence_refs=refs, confidence=0.9)
+    assert draft.evidence_refs == refs[:MAX_CITATIONS]
+    with pytest.raises(ValueError):
+        FindingDraft(category="logs", observation="x", evidence_refs=[], confidence=0.5)
+
+
+def test_model_garbled_incident_id_cannot_widen_or_break_scope(opened: Platform) -> None:
+    from agents.runner import trusted_context
+
+    ctx = trusted_context(agents.METRICS, INCIDENT_ID, "simulator", "corr")
+    (tool,) = opened.discovery.discover(ctx, ("metrics",), exclude={"query_prometheus"})
+    args = {"service": "payment-service", "time_window_minutes": 30}
+    for bad in (INCIDENT_ID[:-3], "INC-2002"):
+        assert run(tool.ainvoke({**args, "incident_id": bad}))["status"] == "ok"
+
+
+def test_log_search_truncates_instead_of_exceeding_the_output_cap(opened: Platform) -> None:
+    result = call(opened, agents.LOGS, "search_application_logs",
+                  {"service": "payment-service", "time_window_minutes": 60, "limit": 50})
+    assert result["status"] == "ok", result
+    data = result["data"]
+    assert data["entries"] and len(data["entries"]) < data["total_matches"] and data["truncated"]
 
 
 class RecordingChat(FakeChat):

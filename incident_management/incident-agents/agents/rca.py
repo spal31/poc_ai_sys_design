@@ -1,5 +1,6 @@
 """RCA Agent: correlates findings into an evidence-linked report; code validates it."""
 
+import logging
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime
@@ -7,12 +8,14 @@ from typing import Literal
 
 from agents import prompts
 from agents.outputs import RcaDraft
-from agents.runner import AgentRunner, AgentSpec
+from agents.runner import AgentRunner, AgentSpec, log_excerpt
 from bootstrap import Platform
 from contracts import agents
 from contracts.rca import RcaReport
 
 SPEC = AgentSpec(agents.RCA, prompts.RCA, ("memory",))
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,30 @@ class RcaAgent:
         self._clock = clock
 
     async def analyse(
+        self,
+        incident_id: str,
+        *,
+        required_categories: Collection[str],
+        trace_id: str,
+        feedback: str = "",
+    ) -> RcaOutcome:
+        outcome = await self._analyse(
+            incident_id, required_categories=required_categories, trace_id=trace_id, feedback=feedback
+        )
+        report = outcome.report
+        logger.info(
+            "rca_result incident_id=%s trace_id=%s status=%s confidence=%s findings=%s evidence=%s "
+            "issues=%s root_cause=%r",
+            incident_id, trace_id, outcome.status,
+            report.confidence if report else None,
+            len(report.supporting_finding_ids) if report else 0,
+            len(report.supporting_evidence) if report else 0,
+            list(outcome.issues),
+            log_excerpt(report.root_cause) if report else None,
+        )
+        return outcome
+
+    async def _analyse(
         self,
         incident_id: str,
         *,

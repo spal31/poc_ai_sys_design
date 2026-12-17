@@ -24,7 +24,7 @@ from langgraph.types import Send, interrupt
 from agents.investigators import InvestigatorAgent
 from agents.master import MasterAgent, covered_categories, missing_tasks
 from agents.rca import RcaAgent
-from agents.remedy import RemedyAgent
+from agents.remedy import RemedyAgent, feedback_for
 from agents.runner import AgentRunner
 from bootstrap import Platform
 from contracts.actions import ApprovalRecord, RemediationProposal, compute_plan_hash
@@ -350,7 +350,7 @@ class IncidentWorkflow:
         reasons = state.get("remedy_reasons") or []
         outcome = await self._remedy.propose(
             state["incident_id"], attempt=attempt, trace_id=state["trace_id"],
-            feedback="Previous proposal failed: " + ", ".join(reasons) if reasons else "",
+            feedback=feedback_for(reasons),
         )
         update: dict[str, Any] = {
             "remedy_attempts": attempt, "remedy_status": outcome.status, "remedy_reasons": list(outcome.reasons),

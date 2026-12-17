@@ -1,11 +1,13 @@
 """Structured outputs the LLM must produce. Application code turns them into trusted records."""
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from contracts.actions import ParamValue
 from contracts.findings import FindingCategory
 from contracts.ids import Identifier
 from contracts.rca import RejectedHypothesis
+
+MAX_CITATIONS = 20  # matches contracts.findings: a stored finding cites at most 20 refs
 
 
 class _Output(BaseModel):
@@ -18,6 +20,16 @@ class FindingDraft(_Output):
     evidence_refs: list[Identifier] = Field(min_length=1, max_length=20)
     confidence: float = Field(ge=0.0, le=1.0)
     contradicts: list[Identifier] = Field(default_factory=list, max_length=20)
+
+    @field_validator("evidence_refs", mode="before")
+    @classmethod
+    def _cap_citations(cls, value: object) -> object:
+        """Keep the first MAX_CITATIONS distinct refs. Extra citations for one finding are
+        redundant, and rejecting a correct finding over citation count loses the whole task.
+        Grounding is unaffected: every kept ref is still checked against the evidence ledger."""
+        if isinstance(value, list):
+            return list(dict.fromkeys(value))[:MAX_CITATIONS]
+        return value
 
 
 class InvestigationOutput(_Output):

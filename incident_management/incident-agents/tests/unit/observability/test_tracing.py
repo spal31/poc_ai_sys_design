@@ -6,6 +6,8 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
+
+from agents.prompts import PROMPT_VERSION
 from langchain_core.messages import AIMessage
 from pydantic import BaseModel
 
@@ -87,7 +89,7 @@ def test_agent_span_records_versions_and_failures(approvals: InMemoryApprovalSer
     model = ScriptedModel({**happy_handlers(platform), prompts.METRICS: liar})
     run(IncidentWorkflow(WorkflowDeps(platform, model, approvals, clock)).run(incident_payload()))
     span = tracer.named("agent:master_agent")[0]
-    assert span.metadata["prompt_version"] == "1.1" and span.metadata["status"] == "success"
+    assert span.metadata["prompt_version"] == PROMPT_VERSION and span.metadata["status"] == "success"
     assert any(s.metadata.get("status") == "success" and s.metadata.get("context_profile_version") for s in tracer.named("agent:"))
     metrics_node = tracer.named("node:investigate")
     assert any(r.get("error_code") == "ungrounded_output"

@@ -19,6 +19,7 @@ from agents.result import AgentResult, FailureCode, failed
 from bootstrap import Platform
 from context_engine.context_builder import ContextBuildError
 from context_engine.rendering import render_context_for_agent
+from guardrails import redact_text
 from llm import ModelOutputError, ModelTransientError, ReasoningModel
 from prompt_management import PromptProvider, ResolvedPrompt, prompt_name
 from memory.errors import MemoryUnavailableError
@@ -27,6 +28,13 @@ from tool_platform import ToolExecutionContext
 logger = logging.getLogger(__name__)
 
 MAX_EXTRA_CHARS = 1500
+MAX_LOG_EXCERPT_CHARS = 800
+
+
+def log_excerpt(text: str) -> str:
+    """Model prose for a log line: redacted, one line, capped."""
+    one_line = " ".join(redact_text(text).split())
+    return one_line if len(one_line) <= MAX_LOG_EXCERPT_CHARS else one_line[:MAX_LOG_EXCERPT_CHARS] + "..."
 
 
 @dataclass(frozen=True)
