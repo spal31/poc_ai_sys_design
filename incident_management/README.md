@@ -8,7 +8,23 @@ AI-assisted root cause analysis (RCA) and remediation for a payments system. The
 |---|---|
 | [`incident-simulator/`](incident-simulator/) | Implemented |
 | [`incident-ingestion/`](incident-ingestion/) | Alert adapters implemented (Prometheus Alertmanager and Elasticsearch/Kibana payloads normalized to `CanonicalIncident`). Service layer (validation, normalization, enrichment), HTTP API (webhook + incident queries) and the transactional outbox relay (PostgreSQL → Kafka `incident.signals`) implemented |
-| [`incident-agents/`](incident-agents/), [`eval/`](eval/) | Not started |
+| [`incident-agents/`](incident-agents/) | Platform layer (guardrails, tool gateway, memory, context engine), Master/Metrics/Logs/Infrastructure/RCA/Remedy agents, LangGraph workflow with human-approval interrupt, executor and recovery verifier. Tested only with a scripted fake model; no real-LLM run yet. Optional Langfuse tracing and prompt management |
+| [`incident-agents-eval/`](incident-agents-eval/) | Not started (CLAUDE.md only) |
+
+Test results at the last check: simulator 25 passed, ingestion 405 passed (6 skipped, need PostgreSQL), agents 337 passed (1 skipped, needs symlinks).
+
+## Getting started
+
+Prerequisites: Python 3.13+, Docker, Git Bash (for the `docker compose exec` and `curl` examples). Do the steps in order. Each links to the section with the commands.
+
+1. **Simulator tests and batch output.** [Running](#running) in the simulator section.
+2. **Ingestion tests.** Step 2 of [Running the ingestion service](#running-the-ingestion-service). The 6 skipped tests need PostgreSQL (`OUTBOX_TEST_POSTGRES=1`).
+3. **Ingestion live** (PostgreSQL, Kafka, outbox worker, API, test webhook, Kafka consumer). Steps 1-8 of [Running the ingestion service](#running-the-ingestion-service).
+4. **Simulator live mode** with Prometheus, Alertmanager, Elasticsearch and Kibana. [Live mode](#live-mode), then [End-to-end](#end-to-end-simulated-incidents--kafka) to push the alerts through ingestion into Kafka.
+5. **Agent tests** (no LLM needed). [Running the agents' tests](#running-the-agents-tests).
+6. **Agents with a real LLM and Langfuse traces.** [Running the agents with a real LLM](#running-the-agents-with-a-real-llm-and-langfuse-traces).
+
+Steps 5 and 6 are independent of Docker. The agents read the simulator's committed `sample-output/`, and there is no Kafka consumer feeding them yet.
 
 ## Incident simulator
 
@@ -240,3 +256,77 @@ If Kibana alerts are rejected, see the `422` row in Troubleshooting (a rule is m
 | `docker compose exec` path errors on Windows | Keep the leading `//` in `//opt/kafka/...` (Git Bash path conversion) |
 
 Configuration (env vars), the wire format, validation and normalization rules, and the API contracts are in [`incident-ingestion/CLAUDE.md`](incident-ingestion/CLAUDE.md). A tour of the code is in [`incident-ingestion/CODE_GUIDE.md`](incident-ingestion/CODE_GUIDE.md). Mandatory rules are in [`incident-ingestion/RULES.md`](incident-ingestion/RULES.md).
+
+## Incident agents
+
+[`incident-agents/`](incident-agents/) does RCA and proposes remediations over the simulator's output. Everything is POC simulation: stores are in-memory, tools read the simulator's `sample-output/`, and the remediation executor only simulates.
+
+```
+incident payload ─► validate ─► Master plan ─► Metrics / Logs / Infrastructure agents (parallel)
+   ─► findings gate ─► RCA ─► Remedy (policy + sandbox dry-run) ─► human approval (interrupt)
+   ─► executor ─► recovery verifier ─► consolidation   (or escalation at any gate)
+```
+
+The LLM only proposes. Every tool call goes through `ToolGateway`, evidence ids come only from tool results, a remediation needs a verified single-use approval bound to the plan hash, and `ground_truth.json` is never read. Details are in [`incident-agents/CLAUDE.md`](incident-agents/CLAUDE.md) and [`incident-agents/CODE_GUIDE.md`](incident-agents/CODE_GUIDE.md).
+
+### Running the agents' tests
+
+No network, Redis, PostgreSQL or LLM is needed. Run from `incident-agents/`:
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q                                          # all tests: 337 passed, 1 skipped
+python -m pytest tests/integration -v                        # INC-1001 end to end + prompt-injection test
+python -m pytest tests/unit/workflow tests/unit/agents -v    # workflow and agent rules
+```
+
+`tests/integration/test_inc_1001_e2e.py` runs the full path (plan, investigate, RCA, remedy, approval, execute, verify) on the DB pool scenario with a scripted model. The second test puts a prompt injection in the logs and checks it cannot change permissions.
+
+### Running the agents with a real LLM and Langfuse traces
+
+[`incident-agents/scripts/run_incident.py`](incident-agents/scripts/run_incident.py) runs the DB pool incident (`INC-1001`) through the full workflow with your model, then pauses for your approval of the proposed remediation (simulated, nothing real changes). It has not yet been run against a real model or a live Langfuse server, so expect some debugging on the first run.
+
+**1. Get keys.** An OpenAI API key, and a Langfuse project (cloud.langfuse.com) with its public and secret key from Settings → API Keys.
+
+**2. Install** (from `incident-agents/`). `langchain-openai` is separate because `requirements.txt` only has a comment about provider packages.
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pip install langchain-openai
+```
+
+**3. Set the environment** for the terminal session (PowerShell). Or put the same names in a gitignored `incident-agents/.env`, which the script loads.
+
+```powershell
+$env:OPENAI_API_KEY = "sk-..."
+$env:AGENTS_LLM_MODEL = "openai:gpt-4.1"
+$env:AGENTS_TRACING_ENABLED = "true"
+$env:AGENTS_TRACING_CAPTURE_CONTENT = "true"    # optional: adds prompts, replies and tool results (redacted, capped at 4000 chars)
+$env:LANGFUSE_PUBLIC_KEY = "pk-lf-..."
+$env:LANGFUSE_SECRET_KEY = "sk-lf-..."
+$env:LANGFUSE_BASE_URL = "https://cloud.langfuse.com"   # US region: https://us.cloud.langfuse.com
+```
+
+Use a tool-calling model such as `gpt-4.1` or `gpt-4o`. The code forces `temperature=0`, which some reasoning models (o-series, gpt-5) reject. Without `AGENTS_TRACING_ENABLED=true` the run works but sends nothing to Langfuse.
+
+**4. Run.**
+
+```powershell
+python scripts/run_incident.py
+```
+
+Options: `--yes` / `--no` answer the approval prompt automatically. `--scenario redis-memory-exhaustion` runs the Redis scenario, but remediation and recovery checking are built around the DB pool scenario, so it may fail or escalate. Expected output: a `Running INC-1001 ...` line (several minutes of model calls), an **Approval requested** block (the scripted tests propose `pool_max_connections` 10 → 20), a `[y/N]` prompt, then the final state. An `ESCALATED` status is a valid outcome: a guardrail stopped the run, for example because a finding cited evidence no tool returned. A normal run should make far fewer than the ~176-call worst case, but there is no token or cost budget, so watch your OpenAI usage.
+
+**5. Read the trace.** In Langfuse go to Tracing → Sessions → `INC-1001`. The approval pause makes `run` and `resume` two traces in one session. Each has the tree `incident_workflow.run` > `node:<name>` > `agent:<id>` > `llm_call` / `tool:<id>`, with scores `incident_recovered`, `rca_validated` and `recovery_verified` on the root span. If nothing appears, check the keys and the region URL: when the Langfuse client can't start, tracing turns off with only a logged warning.
+
+**6. Optional: manage prompts in Langfuse.**
+
+```powershell
+python -m prompt_management            # dry run: lists local prompts that differ from Langfuse
+python -m prompt_management --apply    # creates versions labelled "staging"
+$env:AGENTS_PROMPT_SOURCE = "langfuse"; $env:AGENTS_PROMPT_LABEL = "staging"; python scripts/run_incident.py
+```
+
+Promoting a version to `production` is a manual step in the Langfuse UI.
+
+Not implemented yet: Redis/PostgreSQL stores, the traces tool, the Kafka consumer of `incident.signals`, approver authentication and a durable approval pause. See the Known gaps in the agents CLAUDE.md.
