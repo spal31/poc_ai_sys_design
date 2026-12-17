@@ -2,7 +2,7 @@
 
 This guide explains every package in `incident-agents/` (tests excluded), how a request flows through it, and how the modules depend on each other. For commands, settings and the rules the code enforces see [CLAUDE.md](CLAUDE.md). For agent rules see [../.claude/rules/agents.md](../.claude/rules/agents.md).
 
-**What exists today.** Two layers. The deterministic *platform layer*: guardrails, a tool gateway with tools, active and durable memory, and a context builder. On top of it, the *agent layer*: Master, Metrics, Logs, Infrastructure, RCA and Remedy agents, a LangChain tool-loop model wrapper, a LangGraph workflow with a human-approval pause, a separate remediation executor, a recovery verifier, an optional Langfuse tracing layer and optional Langfuse prompt management. An *intake layer* (`intake/`) feeds the workflow from the Kafka topic `incident.signals`. The agent layer has only been run against a scripted fake model in tests, never a real LLM. Stores, the sandbox and the executor's target are in-process simulations behind interfaces, so real Redis and PostgreSQL implementations can replace them.
+**What exists today.** Two layers. The deterministic *platform layer*: guardrails, a tool gateway with tools, active and durable memory, and a context builder. On top of it, the *agent layer*: Master, Metrics, Logs, Infrastructure, RCA and Remedy agents, a LangChain tool-loop model wrapper, a LangGraph workflow with a human-approval pause, a separate remediation executor, a recovery verifier, an optional Langfuse tracing layer and optional Langfuse prompt management. An *intake layer* (`intake/`) feeds the workflow from the Kafka topic `incident.signals`. The agent layer has only been run against a scripted fake model in tests, never a real LLM. Stores, the sandbox and the executor's target are in-process simulations behind interfaces, so real implementations can replace them. Active memory already has a Redis (Sentinel) implementation, selected by config; PostgreSQL does not exist yet.
 
 **The core idea.** The LLM only *requests* things. Deterministic code decides what is allowed, what context the model sees and what gets stored. Nothing the model writes can change its own identity, scope or permissions.
 
@@ -29,7 +29,7 @@ This guide explains every package in `incident-agents/` (tests excluded), how a 
           │                  adapters (tool_platform/adapters/*)
           ▼                            ▼
    memory/ stores  ◄────────  simulator files (metrics.json, logs.ndjson),
-   Active (Redis-style)       topology, runbooks, simulated remediation state
+   Active (in-process or Redis) topology, runbooks, simulated remediation state
    Durable (Postgres-style)
    Evidence ledger
 ```
@@ -119,7 +119,7 @@ Three stores with different jobs:
 
 | Store | Role | In this repo |
 |---|---|---|
-| Active memory (`ActiveMemoryStore`) | Short-term, per-incident working state: metadata, findings, summaries, events, RCA, sections. Every key has a TTL. | `InMemoryActiveMemory`, which mirrors the Redis key design in `keys.py`. |
+| Active memory (`ActiveMemoryStore`) | Short-term, per-incident working state: metadata, findings, summaries, events, RCA, sections. Every key has a TTL. | `InMemoryActiveMemory` (default), which mirrors the Redis key design in `keys.py`, and `RedisActiveMemory` (Redis behind Sentinel), chosen by `AGENTS_ACTIVE_MEMORY_BACKEND`. |
 | Durable knowledge (`DurableKnowledgeStore`) | Long-term validated history: incidents, RCA, knowledge, remediation outcomes, runbooks. | `InMemoryDurableKnowledge`, with validated-only search and atomic upserts like PostgreSQL. |
 | Evidence ledger (`EvidenceStore`) | Which evidence ids tools actually returned for each incident. | `InMemoryEvidenceLedger`, bounded, first write wins. |
 
@@ -128,7 +128,8 @@ Three stores with different jobs:
 | `protocols.py` | The three store interfaces. |
 | `schemas.py` | Stored models: `VersionedText`, `IncidentEvent`, `RunbookRecord`, `KnowledgeRecord`, `RemediationRecord`, `ConsolidationBundle`. |
 | `keys.py` | Redis key builders and the allowlist of section names. |
-| `active_memory.py` | The active store: TTL emulation with an injected clock, versioned summaries (optimistic concurrency), idempotent finding writes, capped events and findings. |
+| `active_memory.py` | The in-process active store: TTL emulation with an injected clock, versioned summaries (optimistic concurrency), idempotent finding writes, capped events and findings. |
+| `redis_active_memory.py` | The Redis active store, same behavior as above. See "Redis active memory" below. |
 | `durable_memory.py` | The durable store: searches return only validated records for the given service and exclude the current incident. |
 | `similarity.py` | Lexical relevance. A stand-in for pgvector similarity. |
 | `evidence_ledger.py` | The ledger described above. |
@@ -427,18 +428,29 @@ Failure handling common to every node: a memory-store outage sets `halted` and e
 - **A real model:** build it with `build_chat_model(settings.llm_model)`, wrap it in `LangChainReasoningModel(chat, platform.tracer)` and pass it as `WorkflowDeps.model`.
 - **Langfuse prompts on:** set `AGENTS_PROMPT_SOURCE=langfuse` and the SDK's `LANGFUSE_*` variables, run `python -m prompt_management --apply` once to create `staging` versions, then promote the ones you want to the `production` label in Langfuse (or set `AGENTS_PROMPT_LABEL`).
 - **Tracing on:** set `AGENTS_TRACING_ENABLED=true` and the Langfuse SDK's `LANGFUSE_*` variables; call `platform.tracer.flush()` before a short-lived process exits.
-- **A real store:** implement the matching `Protocol` in `memory/protocols.py`, then replace the in-memory class in `bootstrap.build_platform` (it creates the stores itself today; only the approval service is passed in) and run the existing tests against it.
+- **A real store:** implement the matching `Protocol` in `memory/protocols.py`, then replace the in-memory class in `bootstrap.build_platform` (it creates the stores itself today; only the approval service is passed in) and run the existing tests against it. Active memory is the worked example: `bootstrap.build_active_memory` picks the implementation from settings, and the contract tests are parametrized over both.
+
+### Redis active memory
+
+`RedisActiveMemory` (`memory/redis_active_memory.py`) implements `ActiveMemoryStore` over a Redis master found through Sentinel.
+
+- **Selection and config.** `AGENTS_ACTIVE_MEMORY_BACKEND=redis` makes `bootstrap.build_active_memory` call `RedisActiveMemory.from_sentinel(...)` with the `AGENTS_REDIS_*` settings (`config.py`: sentinels, master name, passwords as `SecretStr`, socket timeout, pool size, address map). Construction does no network I/O. `Platform.aclose()` closes the pool, and the two scripts call it on exit.
+- **Same keys, TTL and limits as the in-memory store** (`keys.py`, `MAX_EVENTS`, `MAX_FINDINGS`). Metadata, sections and RCA are strings written with `SET ... EX`. Findings are a hash, summaries a hash of `{version, text}`, events a capped stream plus a `...:events:seq` counter. Every key is written with a TTL.
+- **Atomicity through Lua.** Three small scripts keep concurrent workers from interleaving: finding insert with the cap, the summary compare-and-set (`VersionConflictError` on a stale version), and event append (the sequence number is assigned inside the script so it matches stream order).
+- **Failures are outages, not empty results.** Any Redis, socket or timeout error becomes `MemoryUnavailableError` carrying only the exception type (the original message can hold a host or password). The context builder, tools and workflow already treat that as "unavailable", so an outage escalates the incident and never reads as "no data".
+- **Failover.** All reads and writes go to the Sentinel-elected master (a replica could lag and break the compare-and-set). A command that races a failover raises `MemoryUnavailableError`, and the next call discovers the new master. `_MappedSentinel` can rewrite the advertised master host (`AGENTS_REDIS_ADDRESS_MAP`), needed when Sentinel advertises a name the client cannot resolve, as with the compose setup on some hosts.
+- **Scope.** Redis is working state only. Durable records, audit and approvals belong in PostgreSQL (rules in `.claude/rules/python-standards.md` §12).
 
 ## Tests
 
-`pytest` runs everything from this folder with no network, Redis, PostgreSQL or LLM (349 tests at the time of writing). Fixtures in `tests/conftest.py` build a full `Platform` over the simulator's `db-pool-exhaustion` sample output with a fake clock. `tests/integration/test_inc_1001_e2e.py` walks the whole incident (investigation, RCA, approval, remediation, consolidation). `tests/unit/test_review_regressions.py` pins the fixes from the code reviews.
+`pytest` runs everything from this folder with no network, Redis server, PostgreSQL or LLM (Redis is `fakeredis`; the live Sentinel test in `tests/integration/test_redis_sentinel_live.py` is skipped unless `AGENTS_TEST_REDIS_SENTINELS` is set). `tests/unit/memory/test_redis_active_memory.py` runs one contract suite against both active stores, so the two cannot drift apart. Fixtures in `tests/conftest.py` build a full `Platform` over the simulator's `db-pool-exhaustion` sample output with a fake clock. `tests/integration/test_inc_1001_e2e.py` walks the whole incident (investigation, RCA, approval, remediation, consolidation). `tests/unit/test_review_regressions.py` pins the fixes from the code reviews.
 
 Review-fix regression tests (`tests/unit/workflow/test_review_fixes.py`) cover partial evidence with a failed infrastructure task, store outages, approval binding/approver/deadline, one run per incident, provider-error classification and secret hygiene, tool-result escaping, the executor's malformed-result guard and the prompt-label guards. Prompt-management tests (`tests/unit/prompts/test_prompt_management.py`) cover validation, the Langfuse provider's arguments and every fallback path, the runner using remote versus local text, prompt metadata on spans, generation linking, platform wiring and the sync command's governance (dry run, `staging` only, no `production`, no overwrite). Tracing tests (`tests/unit/observability/test_tracing.py`) cover the span tree and parents, session and scores, the interrupt not being an error, content off by default, redaction and the size cap, the Langfuse adapter against a fake client, a broken client not breaking the workflow, audit fail-closed behaviour, and generation spans. Intake tests (`tests/unit/intake/test_intake.py`) cover envelope mapping, the service and priority fallbacks, skipped and rejected events never reaching the workflow, a redelivered `event_id` running once, escalation and pending-approval outcomes, the real workflow reaching the approval gate from an ingested event with nothing applied, and the consume loop committing every message even when handling fails. This test directory has no `__init__.py`, like the other test directories, so it does not shadow the `intake` package. Agent-layer tests: `tests/fakes.py` has `ScriptedModel` (runs real tool calls through the Gateway, records evidence like the real loop) and `happy_handlers` for INC-1001. `tests/unit/agents/test_agents.py` covers the LangChain tool loop (using a fake chat model), the runner's retry, timeout and fail-closed behaviour, plan validation, the executor and the verifier. `tests/unit/workflow/test_workflow.py` runs the whole graph: the full INC-1001 path with approval, rejected and expired approvals, an agent identity as approver, a fallback plan, fabricated evidence, an ungrounded RCA, blocked, unknown and out-of-range actions, a fix too small to verify, and an invalid incident.
 
 ## Not built yet
 
 - A run with a real LLM, and any evaluation (`eval/` is empty); prompts are untested against a real model.
-- Real Redis and PostgreSQL stores; the workflow checkpointer defaults to in-memory.
+- A PostgreSQL store (durable knowledge, audit, approvals); the other stores, the approval service and the workflow checkpointer are in-memory. Redis exists for active memory only.
 - A live Langfuse run (tracing and prompts are only tested against fakes or the credential-less SDK), Langfuse evaluations and datasets, prompt variables and chat prompts, one trace across the approval pause, a traces tool, an authenticated approval service, and per-execution concurrency limits.
 - Kafka intake is built (`intake/`), but it has only run against a fake consumer. It has no real broker test and does not retry a failed message. Its dedupe set is in memory, so after a restart only the workflow's one-run-per-incident check protects against a redelivery. Ingested alerts are investigated against simulator sample data chosen by alert name, not live telemetry. A run paused for approval can only be resumed by code that calls `workflow.resume`, because there is no approval API.
 - Master does not save an orchestration summary; Remedy cannot call `save_remediation_plan` or `request_human_approval` as tools (the workflow does those steps).

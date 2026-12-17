@@ -90,6 +90,7 @@ async def main() -> int:
         return 0
     finally:
         platform.tracer.flush()
+        await platform.aclose()
 
 
 if __name__ == "__main__":

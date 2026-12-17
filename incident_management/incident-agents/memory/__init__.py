@@ -12,6 +12,7 @@ from memory.errors import (
 from memory.evidence_ledger import InMemoryEvidenceLedger
 from memory.memory_service import MemoryService
 from memory.protocols import ActiveMemoryStore, DurableKnowledgeStore, EvidenceStore
+from memory.redis_active_memory import RedisActiveMemory
 from memory.runbook_loader import load_runbooks
 from memory.schemas import (
     ConsolidationBundle,
@@ -39,6 +40,7 @@ __all__ = [
     "KnowledgeRecord",
     "MemoryService",
     "MemoryUnavailableError",
+    "RedisActiveMemory",
     "RemediationRecord",
     "RunbookRecord",
     "VersionConflictError",

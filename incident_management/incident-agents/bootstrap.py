@@ -36,10 +36,12 @@ from guardrails import (
 )
 from memory import (
     ConsolidationService,
+    ActiveMemoryStore,
     InMemoryActiveMemory,
     InMemoryDurableKnowledge,
     InMemoryEvidenceLedger,
     MemoryService,
+    RedisActiveMemory,
     load_runbooks,
 )
 from observability import (
@@ -87,7 +89,7 @@ class Platform:
     memory_service: MemoryService
     consolidation: ConsolidationService
     audit: InMemoryAuditService
-    active: InMemoryActiveMemory
+    active: ActiveMemoryStore
     durable: InMemoryDurableKnowledge
     evidence: InMemoryEvidenceLedger
     simulation: SimulationLedger
@@ -98,6 +100,32 @@ class Platform:
     tracer: Tracer
     prompts: PromptProvider
     """Read by the deterministic recovery verifier only; agents reach metrics via the gateway."""
+
+    async def aclose(self) -> None:
+        """Release network resources (the Redis connection pool). Safe to call for in-memory stores."""
+        if isinstance(self.active, RedisActiveMemory):
+            await self.active.aclose()
+
+
+def build_active_memory(settings: PlatformSettings, clock: Callable[[], datetime]) -> ActiveMemoryStore:
+    incident_ttl = timedelta(seconds=settings.active_incident_ttl_seconds)
+    scratchpad_ttl = timedelta(seconds=settings.agent_scratchpad_ttl_seconds)
+    if settings.active_memory_backend == "redis":
+        password = settings.redis_password
+        sentinel_password = settings.redis_sentinel_password
+        return RedisActiveMemory.from_sentinel(
+            settings.sentinel_endpoints(),
+            master_name=settings.redis_sentinel_master_name,
+            clock=clock,
+            incident_ttl=incident_ttl,
+            scratchpad_ttl=scratchpad_ttl,
+            password=password.get_secret_value() if password else None,
+            sentinel_password=sentinel_password.get_secret_value() if sentinel_password else None,
+            socket_timeout=settings.redis_socket_timeout_seconds,
+            max_connections=settings.redis_max_connections,
+            address_map=settings.address_map(),
+        )
+    return InMemoryActiveMemory(clock=clock, incident_ttl=incident_ttl, scratchpad_ttl=scratchpad_ttl)
 
 
 def build_platform(
@@ -113,16 +141,12 @@ def build_platform(
     prompt_provider: PromptProvider | None = None,
     prompt_version: str | None = None,
 ) -> Platform:
-    """Build the full platform on in-memory stores. Swap stores via the Protocols later."""
+    """Build the full platform. Active memory is in-process or Redis (Sentinel); the other stores are in-memory."""
     root = settings.simulator_root
     inventory = ServiceInventory.from_topology_file(
         root / "topology" / "services.yaml", environments=(settings.environment,)
     )
-    active = InMemoryActiveMemory(
-        clock=clock,
-        incident_ttl=timedelta(seconds=settings.active_incident_ttl_seconds),
-        scratchpad_ttl=timedelta(seconds=settings.agent_scratchpad_ttl_seconds),
-    )
+    active = build_active_memory(settings, clock)
     durable = InMemoryDurableKnowledge()
     evidence = InMemoryEvidenceLedger()
     agent_guardrail = AgentOutputGuardrail(evidence, inventory)

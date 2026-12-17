@@ -8,6 +8,8 @@
 #   Kibana        http://localhost:5601
 #   PostgreSQL    localhost:5432          incident-ingestion outbox (db incidents)
 #   Kafka         localhost:9092          topic incident.signals
+#   Redis         localhost:6379/6380     agent short-term memory: master + replica
+#   Sentinel      localhost:26379-26381   3 sentinels, master name incident-master (quorum 2)
 services:
   prometheus:
     image: prom/prometheus:v3.5.0
@@ -81,3 +83,109 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"   # the outbox worker creates incident.signals
       KAFKA_HEAP_OPTS: "-Xmx256m -Xms256m"
+
+  # Agent short-term memory (incident-agents, AGENTS_ACTIVE_MEMORY_BACKEND=redis): one master, one replica and
+  # three Sentinels (quorum 2) for automatic failover. Everything is advertised as host.docker.internal:<host port>
+  # so the same addresses work from the containers and from Python on the host (Docker Desktop resolves that name
+  # on the host too; on Linux add it to /etc/hosts). Host port 6379 clashes with ../transaction_fraud_detection's
+  # Redis, so run one stack at a time. No password locally; set AGENTS_REDIS_PASSWORD plus requirepass/masterauth
+  # for anything shared.
+  redis-master:
+    image: redis:7.4
+    command: ["redis-server", "--port", "6379", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  redis-replica:
+    image: redis:7.4
+    command: ["redis-server", "--port", "6380", "--appendonly", "yes", "--replicaof", "host.docker.internal", "6379",
+              "--replica-announce-ip", "host.docker.internal", "--replica-announce-port", "6380"]
+    ports:
+      - "6380:6380"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - redis-master
+
+  redis-sentinel-1:
+    image: redis:7.4
+    # Sentinel rewrites its config at runtime, so it is generated into a writable path instead of mounted.
+    command:
+      - sh
+      - -c
+      - |
+        cat > /tmp/sentinel.conf <<EOF
+        port 26379
+        sentinel resolve-hostnames yes
+        sentinel announce-hostnames yes
+        sentinel announce-ip host.docker.internal
+        sentinel announce-port 26379
+        sentinel monitor incident-master host.docker.internal 6379 2
+        sentinel down-after-milliseconds incident-master 5000
+        sentinel failover-timeout incident-master 15000
+        sentinel parallel-syncs incident-master 1
+        EOF
+        exec redis-sentinel /tmp/sentinel.conf
+    ports:
+      - "26379:26379"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - redis-master
+      - redis-replica
+
+  redis-sentinel-2:
+    image: redis:7.4
+    # Sentinel rewrites its config at runtime, so it is generated into a writable path instead of mounted.
+    command:
+      - sh
+      - -c
+      - |
+        cat > /tmp/sentinel.conf <<EOF
+        port 26380
+        sentinel resolve-hostnames yes
+        sentinel announce-hostnames yes
+        sentinel announce-ip host.docker.internal
+        sentinel announce-port 26380
+        sentinel monitor incident-master host.docker.internal 6379 2
+        sentinel down-after-milliseconds incident-master 5000
+        sentinel failover-timeout incident-master 15000
+        sentinel parallel-syncs incident-master 1
+        EOF
+        exec redis-sentinel /tmp/sentinel.conf
+    ports:
+      - "26380:26380"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - redis-master
+      - redis-replica
+
+  redis-sentinel-3:
+    image: redis:7.4
+    # Sentinel rewrites its config at runtime, so it is generated into a writable path instead of mounted.
+    command:
+      - sh
+      - -c
+      - |
+        cat > /tmp/sentinel.conf <<EOF
+        port 26381
+        sentinel resolve-hostnames yes
+        sentinel announce-hostnames yes
+        sentinel announce-ip host.docker.internal
+        sentinel announce-port 26381
+        sentinel monitor incident-master host.docker.internal 6379 2
+        sentinel down-after-milliseconds incident-master 5000
+        sentinel failover-timeout incident-master 15000
+        sentinel parallel-syncs incident-master 1
+        EOF
+        exec redis-sentinel /tmp/sentinel.conf
+    ports:
+      - "26381:26381"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - redis-master
+      - redis-replica

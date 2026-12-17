@@ -111,6 +111,7 @@ async def main() -> int:
         return 0
     finally:
         platform.tracer.flush()  # short-lived process: send pending spans to Langfuse
+        await platform.aclose()
 
 
 if __name__ == "__main__":

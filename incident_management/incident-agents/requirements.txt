@@ -6,3 +6,4 @@ langchain-core==1.7.0
 langfuse==5.0.4
 kafka-python>=3.0
 # Install the provider package for AGENTS_LLM_MODEL, e.g. langchain-anthropic or langchain-openai.
+redis==8.1.0

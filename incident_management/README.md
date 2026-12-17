@@ -260,7 +260,7 @@ Configuration (env vars), the wire format, validation and normalization rules, a
 
 ## Incident agents
 
-[`incident-agents/`](incident-agents/) does RCA and proposes remediations over the simulator's output. Everything is POC simulation: stores are in-memory, tools read the simulator's `sample-output/`, and the remediation executor only simulates.
+[`incident-agents/`](incident-agents/) does RCA and proposes remediations over the simulator's output. Everything is POC simulation: stores are in-memory (short-term memory can optionally use Redis, see below), tools read the simulator's `sample-output/`, and the remediation executor only simulates.
 
 ```
 incident payload ─► validate ─► Master plan ─► Metrics / Logs / Infrastructure agents (parallel)
@@ -272,7 +272,7 @@ The LLM only proposes. Every tool call goes through `ToolGateway`, evidence ids 
 
 ### Running the agents' tests
 
-No network, Redis, PostgreSQL or LLM is needed. Run from `incident-agents/`:
+No network, Redis server, PostgreSQL or LLM is needed (Redis is faked in the tests). Run from `incident-agents/`:
 
 ```bash
 python -m pip install -r requirements-dev.txt
@@ -330,6 +330,40 @@ $env:AGENTS_PROMPT_SOURCE = "langfuse"; $env:AGENTS_PROMPT_LABEL = "staging"; py
 
 Promoting a version to `production` is a manual step in the Langfuse UI.
 
+### Running the agents with Redis (Sentinel) short-term memory
+
+By default the agents' short-term (active) memory is in-process. Set `AGENTS_ACTIVE_MEMORY_BACKEND=redis` to keep it in Redis behind [Redis Sentinel](https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/), so it survives a restart and a Redis master failure. `docker-compose.yml` runs the topology: `redis-master` (:6379), `redis-replica` (:6380) and three sentinels (:26379-26381, master name `incident-master`, quorum 2). Host port 6379 is also used by `../transaction_fraud_detection`'s Redis, so run one stack at a time.
+
+```bash
+docker compose up -d redis-master redis-replica redis-sentinel-1 redis-sentinel-2 redis-sentinel-3
+```
+
+Then point the agents at it (from `incident-agents/`, in the shell or in `.env`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AGENTS_ACTIVE_MEMORY_BACKEND` | `memory` | `redis` turns Redis on |
+| `AGENTS_REDIS_SENTINELS` | `localhost:26379,localhost:26380,localhost:26381` | Comma-separated `host:port` sentinels |
+| `AGENTS_REDIS_SENTINEL_MASTER_NAME` | `incident-master` | Master name configured in the sentinels |
+| `AGENTS_REDIS_PASSWORD` / `AGENTS_REDIS_SENTINEL_PASSWORD` | unset | Redis and Sentinel passwords (kept as secrets, never logged). The local compose setup has no password. |
+| `AGENTS_REDIS_ADDRESS_MAP` | unset | `advertised=actual` host rewrites, e.g. `host.docker.internal=127.0.0.1` |
+| `AGENTS_REDIS_SOCKET_TIMEOUT_SECONDS` | `2` | Connect and command timeout |
+| `AGENTS_REDIS_MAX_CONNECTIONS` | `20` | Pool size |
+
+The compose sentinels advertise the master as `host.docker.internal:<port>` so the same address works inside Docker and from the host. Docker Desktop normally makes that name resolvable on the host. If it does not (a `getaddrinfo failed` error), set `AGENTS_REDIS_ADDRESS_MAP=host.docker.internal=127.0.0.1`. A bad `AGENTS_REDIS_SENTINELS` value fails at startup.
+
+What to expect: the agents use the same keys and TTLs as the in-memory store (7 days for incident keys, 1 hour for agent scratchpads). Look at them with `docker compose exec redis-master redis-cli --scan --pattern "incident:*"` (add a leading `//` to paths in Git Bash if you pass any). If the master dies, Sentinel promotes the replica in about 5-10 seconds. Calls made in that window fail with a memory outage, so an incident escalates instead of continuing on missing data, and later calls reach the new master. Redis is working state only, so PostgreSQL stays the durable record. The approval service, evidence ledger, durable knowledge and the workflow checkpointer are still in-memory, so a restart still loses a paused approval.
+
+Tests: the unit tests use `fakeredis` (installed by `requirements-dev.txt`) and need no server. To run the live check against the compose topology:
+
+```bash
+AGENTS_TEST_REDIS_SENTINELS=localhost:26379,localhost:26380,localhost:26381 \
+AGENTS_TEST_REDIS_ADDRESS_MAP=host.docker.internal=127.0.0.1 \
+python -m pytest tests/integration/test_redis_sentinel_live.py -v
+```
+
+To see a failover, run `docker compose stop redis-master`, wait about 10 seconds and check `docker compose exec redis-sentinel-1 redis-cli -p 26379 sentinel get-master-addr-by-name incident-master`: it now reports port 6380. `docker compose start redis-master` brings the old master back as a replica.
+
 ### Running the agents from Kafka
 
 [`incident-agents/scripts/consume_signals.py`](incident-agents/scripts/consume_signals.py) reads `incident.signals`, the topic ingestion's outbox relay publishes to, and runs each firing incident through the same workflow as `run_incident.py`. It has only been tested with a fake consumer, not against a real broker or a real LLM.
@@ -365,4 +399,4 @@ How it behaves:
 - **Errors.** If handling a message raises, the error is logged and the offset is committed anyway, so one bad event cannot block the partition. The event is not retried.
 - **Cost.** Each firing incident makes several minutes of model calls. There is no token or cost budget, so watch your provider usage when the simulator's live mode is raising alerts.
 
-Not implemented yet: Redis/PostgreSQL stores, the traces tool, an approval API and approver authentication, a durable approval pause, retry or dead-lettering of failed messages from Kafka, and telemetry for alerts other than the two simulator scenarios. See the Known gaps in the agents CLAUDE.md.
+Not implemented yet: the PostgreSQL store (Redis short-term memory exists, see above), the traces tool, an approval API and approver authentication, a durable approval pause, retry or dead-lettering of failed messages from Kafka, and telemetry for alerts other than the two simulator scenarios. See the Known gaps in the agents CLAUDE.md.
