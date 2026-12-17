@@ -1,0 +1,237 @@
+"""Runner contract, LangChain tool loop, plan validation, executor and verifier."""
+
+import asyncio
+from typing import Any
+
+import pytest
+from langchain_core.messages import AIMessage
+from pydantic import BaseModel
+
+from agents import prompts
+from agents.master import PlanRejectedError, default_plan, validate_plan
+from agents.outputs import MasterPlanDraft, PlannedTask
+from agents.result import FailureCode
+from agents.runner import AgentRunner, AgentSpec
+from bootstrap import Platform
+from contracts import agents
+from contracts.actions import RemediationProposal
+from executor import RemediationExecutor
+from guardrails import InMemoryApprovalService
+from llm import LangChainReasoningModel, ModelOutputError, ModelRun, ModelTransientError
+from tests.conftest import INCIDENT_ID, FakeClock, call, run
+from verification import RecoveryVerifier
+
+PLAN: dict[str, Any] = {
+    "remediation_id": "REM-1001", "incident_id": INCIDENT_ID, "action_type": "update_config",
+    "target": "payment-service", "parameters": {"pool_max_connections": 20}, "environment": "simulator",
+    "rollback_plan": "restore pool_max_connections=10",
+}
+
+
+class Answer(BaseModel):
+    text: str
+
+
+class FakeChat:
+    def __init__(self, *replies: AIMessage) -> None:
+        self._replies = iter(replies)
+
+    def bind_tools(self, _tools: Any) -> "FakeChat":  # noqa: ANN401
+        return self
+
+    async def ainvoke(self, _messages: Any) -> AIMessage:  # noqa: ANN401
+        return next(self._replies)
+
+
+def tool_call(name: str, args: dict[str, Any], call_id: str = "c1") -> AIMessage:
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
+
+
+# ----- LangChain tool loop ---------------------------------------------------------------
+
+def test_tool_loop_goes_through_gateway_and_tracks_evidence(opened: Platform) -> None:
+    from agents.runner import trusted_context
+
+    ctx = trusted_context(agents.METRICS, INCIDENT_ID, "simulator", "corr")
+    tools = opened.discovery.discover(ctx, ("metrics",))
+    model = LangChainReasoningModel(FakeChat(
+        tool_call("get_db_pool_metrics", {"service": "payment-service", "time_window_minutes": 30}),
+        tool_call("submit_final_answer", {"text": "done"}, "c2")))
+    result = run(model.run(system_prompt="s", user_prompt="u", tools=tools, output_model=Answer, max_steps=4))
+    assert result.output.text == "done" and result.tool_calls == 1 and result.evidence_ids
+    assert any(e.tool_id == "get_db_pool_metrics" and e.agent_id == agents.METRICS for e in opened.audit.events)
+
+
+def test_tool_loop_never_executes_an_undiscovered_tool(opened: Platform) -> None:
+    from agents.runner import trusted_context
+
+    ctx = trusted_context(agents.METRICS, INCIDENT_ID, "simulator", "corr")
+    tools = opened.discovery.discover(ctx, ("metrics",))
+    model = LangChainReasoningModel(FakeChat(
+        tool_call("apply_approved_remediation", PLAN), tool_call("submit_final_answer", {"text": "x"}, "c2")))
+    run(model.run(system_prompt="s", user_prompt="u", tools=tools, output_model=Answer, max_steps=4))
+    assert not any(e.tool_id == "apply_approved_remediation" for e in opened.audit.events)
+    assert opened.remediation.state("payment-service")["pool_max_connections"] == 10
+
+
+@pytest.mark.parametrize("replies,code", [
+    ([AIMessage(content="plain text")], "no_structured_answer"),
+    ([tool_call("submit_final_answer", {"wrong": 1})], "invalid_structured_output"),
+    ([tool_call("nope", {}, str(i)) for i in range(3)], "step_limit_exceeded"),
+])
+def test_tool_loop_failures_are_typed(replies: list[AIMessage], code: str) -> None:
+    model = LangChainReasoningModel(FakeChat(*replies))
+    with pytest.raises(ModelOutputError) as err:
+        run(model.run(system_prompt="s", user_prompt="u", tools=[], output_model=Answer, max_steps=3))
+    assert err.value.code == code
+
+
+# ----- Runner ----------------------------------------------------------------------------
+
+class FlakyModel:
+    def __init__(self, failures: list[Exception]) -> None:
+        self.failures, self.attempts = failures, 0
+
+    async def run(self, **_: Any) -> ModelRun[Answer]:
+        self.attempts += 1
+        if self.failures:
+            raise self.failures.pop(0)
+        return ModelRun(output=Answer(text="ok"))
+
+
+def runner_for(platform: Platform, model: Any, clock: FakeClock) -> tuple[AgentRunner, list[float]]:
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    return AgentRunner(platform, model, clock=clock, sleep=fake_sleep, jitter=lambda: 0.0), sleeps
+
+
+SPEC = AgentSpec(agents.MASTER, prompts.MASTER, ("memory",))
+
+
+def test_runner_retries_transient_errors_with_backoff(opened: Platform, clock: FakeClock) -> None:
+    model = FlakyModel([ModelTransientError()])
+    runner, sleeps = runner_for(opened, model, clock)
+    result = run(runner.run(SPEC, incident_id=INCIDENT_ID, task="plan", output_model=Answer))
+    assert result.status == "success" and model.attempts == 2 and len(sleeps) == 1
+
+
+def test_runner_returns_failure_data_after_bounded_retries(opened: Platform, clock: FakeClock) -> None:
+    model = FlakyModel([ModelTransientError(), ModelTransientError(), ModelTransientError()])
+    runner, _ = runner_for(opened, model, clock)
+    result = run(runner.run(SPEC, incident_id=INCIDENT_ID, task="plan", output_model=Answer))
+    assert result.status == "failed" and result.failure is not None
+    assert result.failure.code is FailureCode.MODEL_UNAVAILABLE and result.failure.retryable
+    assert model.attempts == opened.settings.max_agent_attempts
+
+
+def test_runner_does_not_retry_invalid_output(opened: Platform, clock: FakeClock) -> None:
+    model = FlakyModel([ModelOutputError("invalid_structured_output")])
+    runner, _ = runner_for(opened, model, clock)
+    result = run(runner.run(SPEC, incident_id=INCIDENT_ID, task="plan", output_model=Answer))
+    assert result.failure is not None and result.failure.code is FailureCode.INVALID_OUTPUT
+    assert model.attempts == 1
+
+
+def test_runner_times_out_a_hung_model(opened: Platform, clock: FakeClock) -> None:
+    class Hung:
+        async def run(self, **_: Any) -> None:
+            await asyncio.sleep(60)
+
+    from bootstrap import build_platform  # settings are frozen: build a fast-timeout platform
+    from config import PlatformSettings
+    from tests.conftest import SIMULATOR
+
+    p = build_platform(
+        PlatformSettings(simulator_root=SIMULATOR, agent_run_timeout_seconds=0.05, max_agent_attempts=1),
+        scenario_dirs={}, clock=clock, approvals=InMemoryApprovalService(clock=clock, ttl=__import__("datetime").timedelta(minutes=1)))
+    run(p.active.put_metadata(run(opened.active.get_metadata(INCIDENT_ID))))  # type: ignore[arg-type]
+    runner, _ = runner_for(p, Hung(), clock)
+    result = run(runner.run(SPEC, incident_id=INCIDENT_ID, task="plan", output_model=Answer))
+    assert result.failure is not None and result.failure.code is FailureCode.TIMEOUT
+
+
+def test_runner_fails_closed_for_unknown_incident(platform: Platform, clock: FakeClock) -> None:
+    runner, _ = runner_for(platform, FlakyModel([]), clock)
+    result = run(runner.run(SPEC, incident_id="INC-NOPE", task="plan", output_model=Answer))
+    assert result.failure is not None and result.failure.code is FailureCode.CONTEXT_UNAVAILABLE
+
+
+# ----- Master plan validation ------------------------------------------------------------
+
+def draft(*agent_ids: str) -> MasterPlanDraft:
+    return MasterPlanDraft(tasks=[PlannedTask(agent_id=a, question="q") for a in agent_ids])
+
+
+def test_plan_validator_accepts_required_pair() -> None:
+    plan = validate_plan(INCIDENT_ID, draft("metrics_investigator", "logs_investigator"))
+    assert plan.plan_id == "PLAN-INC-1001" and len(plan.tasks) == 2
+
+
+@pytest.mark.parametrize("ids,reason", [
+    (["metrics_investigator", "remediation_executor"], "unregistered_agent"),
+    (["metrics_investigator", "metrics_investigator", "logs_investigator"], "duplicate_agent"),
+    (["metrics_investigator"], "missing_required_agent"),
+])
+def test_plan_validator_rejects(ids: list[str], reason: str) -> None:
+    with pytest.raises(PlanRejectedError) as err:
+        validate_plan(INCIDENT_ID, draft(*ids))
+    assert reason in err.value.reasons
+
+
+def test_default_plan_covers_required_agents() -> None:
+    assert {t.agent_id for t in default_plan(INCIDENT_ID).tasks} >= {"metrics_investigator", "logs_investigator"}
+
+
+# ----- Executor and verifier -------------------------------------------------------------
+
+def sandboxed(platform: Platform, **overrides: Any) -> RemediationProposal:
+    from tests.conftest import ready_for_remediation
+
+    evidence = ready_for_remediation(platform)
+    proposal = RemediationProposal.model_validate({**PLAN, **overrides, "evidence_refs": [evidence]})
+    assert call(platform, agents.REMEDY, "simulate_remediation", proposal.model_dump(mode="json"))["status"] == "ok"
+    return proposal
+
+
+def test_executor_rejects_missing_approval(opened: Platform) -> None:
+    proposal = sandboxed(opened)
+    outcome = run(RemediationExecutor(opened).execute(proposal, approval_id=None, environment="simulator", correlation_id="c"))
+    assert outcome.status == "rejected"
+    assert opened.remediation.state("payment-service")["pool_max_connections"] == 10
+
+
+def test_executor_rejects_plan_changed_after_approval(opened: Platform, approvals: InMemoryApprovalService) -> None:
+    proposal = sandboxed(opened)
+    approval = approvals.approve(proposal, approved_by="oncall-alice")
+    changed = proposal.model_copy(update={"parameters": {"pool_max_connections": 40}})
+    outcome = run(RemediationExecutor(opened).execute(changed, approval_id=approval.approval_id, environment="simulator", correlation_id="c"))
+    assert outcome.status == "rejected"
+    assert opened.remediation.state("payment-service")["pool_max_connections"] == 10
+
+
+def test_executor_approval_is_single_use(opened: Platform, approvals: InMemoryApprovalService) -> None:
+    proposal = sandboxed(opened)
+    approval = approvals.approve(proposal, approved_by="oncall-alice")
+    executor = RemediationExecutor(opened)
+    first = run(executor.execute(proposal, approval_id=approval.approval_id, environment="simulator", correlation_id="c"))
+    second = run(executor.execute(proposal, approval_id=approval.approval_id, environment="simulator", correlation_id="c"))
+    assert first.status == "completed" and second.status == "rejected"
+
+
+def test_verifier_checks_state_and_threshold(opened: Platform, approvals: InMemoryApprovalService) -> None:
+    proposal = sandboxed(opened)
+    verifier = RecoveryVerifier(opened)
+    assert not run(verifier.verify(proposal)).recovered  # nothing applied yet
+    approval = approvals.approve(proposal, approved_by="oncall-alice")
+    run(RemediationExecutor(opened).execute(proposal, approval_id=approval.approval_id, environment="simulator", correlation_id="c"))
+    result = run(verifier.verify(proposal))
+    assert result.recovered and result.projected_pool_utilization_percent == 50.0
+
+
+def test_verifier_fails_closed_for_actions_without_a_model(opened: Platform) -> None:
+    proposal = RemediationProposal.model_validate({
+        **PLAN, "action_type": "restart_pod", "parameters": {}, "evidence_refs": ["MET-1"]})
+    assert not run(RecoveryVerifier(opened).verify(proposal)).recovered

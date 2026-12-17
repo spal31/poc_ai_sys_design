@@ -42,6 +42,14 @@ from memory import (
     MemoryService,
     load_runbooks,
 )
+from observability import (
+    NOOP_TRACER,
+    Tracer,
+    TracingAuditService,
+    build_langfuse_client,
+    build_tracer,
+)
+from prompt_management import LangfusePromptProvider, LocalPromptProvider, PromptProvider
 from tool_platform import (
     InMemoryAuditService,
     ToolDiscoveryService,
@@ -84,6 +92,11 @@ class Platform:
     evidence: InMemoryEvidenceLedger
     simulation: SimulationLedger
     remediation: RemediationAdapter
+    metrics: MetricsAdapter
+    action_policy: ActionPolicyEngine
+    tracer: Tracer
+    prompts: PromptProvider
+    """Read by the deterministic recovery verifier only; agents reach metrics via the gateway."""
 
 
 def build_platform(
@@ -95,6 +108,9 @@ def build_platform(
     deployments: Mapping[str, Sequence[Deployment]] | None = None,
     initial_remediation_state: Mapping[str, Mapping[str, int]] | None = None,
     approvals: ApprovalStore,
+    tracer: Tracer | None = None,
+    prompt_provider: PromptProvider | None = None,
+    prompt_version: str | None = None,
 ) -> Platform:
     """Build the full platform on in-memory stores. Swap stores via the Protocols later."""
     root = settings.simulator_root
@@ -118,9 +134,10 @@ def build_platform(
         simulation, {k: dict(v) for k, v in (initial_remediation_state or {}).items()}
     )
     action_policy = ActionPolicyEngine()
+    metrics_adapter = MetricsAdapter(catalog)
     deps = ToolDeps(
         inventory=inventory,
-        metrics=MetricsAdapter(catalog),
+        metrics=metrics_adapter,
         logs=LogsAdapter(catalog),
         infrastructure=InfrastructureAdapter(inventory, deployments=deployments),
         memory=memory_adapter,
@@ -133,6 +150,27 @@ def build_platform(
     registry = build_registry(deps)
     policy = ToolPolicyEngine()
     audit = InMemoryAuditService()
+    langfuse_client = None
+    if settings.tracing_enabled or settings.prompt_source == "langfuse":
+        langfuse_client = build_langfuse_client(
+            environment=settings.tracing_environment, tracing_enabled=settings.tracing_enabled
+        )
+    active_tracer = tracer or build_tracer(
+        enabled=settings.tracing_enabled,
+        capture_content=settings.tracing_capture_content,
+        environment=settings.tracing_environment,
+        client=langfuse_client,
+    )
+    local_version = prompt_version or "local"
+    prompts: PromptProvider = prompt_provider or LocalPromptProvider(local_version)
+    if prompt_provider is None and settings.prompt_source == "langfuse" and langfuse_client is not None:
+        prompts = LangfusePromptProvider(
+            langfuse_client,
+            label=settings.prompt_label,
+            local_version=local_version,
+            cache_ttl_seconds=settings.prompt_cache_ttl_seconds,
+            fetch_timeout_seconds=settings.prompt_fetch_timeout_seconds,
+        )
     gateway = ToolGateway(
         registry=registry,
         policy=policy,
@@ -141,7 +179,7 @@ def build_platform(
         action_gate=ActionGate(
             action_policy, approvals, simulation_passed=simulation.passed, clock=clock
         ),
-        audit=audit,
+        audit=audit if active_tracer is NOOP_TRACER else TracingAuditService(audit, active_tracer),
         evidence=evidence,
         clock=clock,
         monotonic=monotonic,
@@ -195,6 +233,10 @@ def build_platform(
         evidence=evidence,
         simulation=simulation,
         remediation=remediation,
+        metrics=metrics_adapter,
+        action_policy=action_policy,
+        tracer=active_tracer,
+        prompts=prompts,
     )
 
 

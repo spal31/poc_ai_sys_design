@@ -2,8 +2,9 @@
 
 import os
 from pathlib import Path
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 _DEFAULT_SIMULATOR_ROOT = Path(__file__).resolve().parent.parent / "incident-simulator"
 
@@ -26,6 +27,35 @@ class PlatformSettings(BaseModel):
     model_window_tokens: int = Field(default=32_000, gt=1000, le=2_000_000)
     instruction_reserve_tokens: int = Field(default=2_000, ge=0)
     output_reserve_tokens: int = Field(default=4_000, ge=0)
+    llm_model: str | None = None
+    """`provider:model` for langchain `init_chat_model`. API keys are read by the provider SDK."""
+    agent_run_timeout_seconds: float = Field(default=120.0, gt=0, le=900)
+    max_agent_steps: int = Field(default=8, gt=0, le=30)
+    max_agent_attempts: int = Field(default=2, gt=0, le=5)
+    max_investigation_rounds: int = Field(default=2, gt=0, le=5)
+    max_remedy_attempts: int = Field(default=2, gt=0, le=5)
+    approval_wait_seconds: int = Field(default=86_400, gt=0, le=604_800)
+    """How long a pending approval may wait before a late decision is refused."""
+    recovery_max_pool_utilization_percent: float = Field(default=70.0, gt=0, le=100)
+    tracing_enabled: bool = False
+    """Langfuse tracing. Credentials come from the SDK's own `LANGFUSE_*` variables."""
+    tracing_capture_content: bool = False
+    """Send prompts, model replies and agent output (redacted) to Langfuse. Off: ids and statuses only."""
+    tracing_environment: str | None = None
+    prompt_source: Literal["local", "langfuse"] = "local"
+    """`langfuse` fetches agent prompts from Langfuse by label and falls back to the local defaults."""
+    prompt_label: str = Field(default="production", min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
+    """Any label except `latest`: that would serve unreviewed versions."""
+    prompt_cache_ttl_seconds: int = Field(default=60, ge=0, le=86_400)
+    prompt_fetch_timeout_seconds: int = Field(default=3, gt=0, le=30)
+    prompt_name_prefix: str = Field(default="incident-agents", min_length=1, max_length=64)
+
+    @field_validator("prompt_label")
+    @classmethod
+    def _label_is_not_latest(cls, value: str) -> str:
+        if value.casefold() == "latest":
+            raise ValueError("prompt_label must not be `latest`: it serves unreviewed versions")
+        return value
 
     @classmethod
     def from_env(cls) -> "PlatformSettings":
