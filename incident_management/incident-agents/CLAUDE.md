@@ -53,8 +53,8 @@ Tests need no network, Redis server, PostgreSQL or LLM (Redis is `fakeredis`; `t
 | memory (read) | `search_validated_rca` | master, RCA, remedy |
 | memory (read) | `search_runbooks` | remedy |
 | memory (read) | `get_remediation_history` | remedy, verification |
-| memory (write) | `save_agent_finding` | investigators, RCA |
-| memory (write) | `save_agent_summary` | all reasoning agents |
+| memory (write) | `save_agent_finding` | RCA (investigators are allowed by policy but not offered it: `AgentSpec.excluded_tools`, the runner persists their findings and summary) |
+| memory (write) | `save_agent_summary` | all reasoning agents (not offered to investigators, see above) |
 | remediation | `simulate_remediation` | remedy |
 | remediation | `apply_approved_remediation` | executor only |
 
@@ -62,7 +62,7 @@ Tests need no network, Redis server, PostgreSQL or LLM (Redis is `fakeredis`; `t
 
 | Package | Responsibility |
 |---|---|
-| `llm/` | `ReasoningModel` protocol; `LangChainReasoningModel` (bounded tool loop, final answer as a `submit_final_answer` tool, tools run via `GatewayTool`); `build_chat_model` (`AGENTS_LLM_MODEL=provider:model`) |
+| `llm/` | `ReasoningModel` protocol; `LangChainReasoningModel` (bounded tool loop, final answer as a `submit_final_answer` tool that is forced on the last step and after a prose reply, tools run via `GatewayTool`); `build_chat_model` (`AGENTS_LLM_MODEL=provider:model`) |
 | `agents/` | `AgentRunner` (context, least-privilege tools, timeout, bounded retry on transient errors, `AgentResult` envelope), `master`, `investigators` (metrics/logs/infrastructure), `rca`, `remedy`, `prompts`, `outputs` |
 | `executor/` | `RemediationExecutor`: the only caller of `apply_approved_remediation`; never given to an LLM |
 | `verification/` | `RecoveryVerifier`: simulator-only projection of pool utilization against `AGENTS_RECOVERY_MAX_POOL_UTILIZATION_PERCENT` |

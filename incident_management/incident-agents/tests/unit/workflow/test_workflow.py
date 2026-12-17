@@ -85,6 +85,49 @@ def test_fabricated_evidence_is_dropped_and_investigation_escalates(platform: Pl
     assert {e["code"] for e in final["errors"]} == {"evidence_incomplete"}
 
 
+def test_investigators_are_not_offered_the_memory_write_tools(
+    platform: Platform, approvals: InMemoryApprovalService, clock: FakeClock
+) -> None:
+    offered: dict[str, set[str]] = {}
+
+    def spy(agent: str, inner: Any) -> Any:
+        async def handler(t: dict[str, Any]) -> InvestigationOutput:
+            offered[agent] = set(t)
+            return await inner(t)
+        return handler
+
+    handlers = happy_handlers(platform)
+    for agent, prompt in [("metrics", prompts.METRICS), ("logs", prompts.LOGS), ("infra", prompts.INFRASTRUCTURE)]:
+        handlers[prompt] = spy(agent, handlers[prompt])
+    wf, _ = make_workflow(platform, approvals, clock, handlers)
+    run(wf.run(incident_payload()))
+    assert set(offered) == {"metrics", "logs", "infra"}
+    for tools in offered.values():
+        assert not tools & {"save_agent_finding", "save_agent_summary"}
+        assert "get_recent_findings" in tools  # read access to memory is kept
+
+
+def test_conflicting_finding_id_is_a_failed_task_not_a_store_outage(
+    platform: Platform, approvals: InMemoryApprovalService, clock: FakeClock
+) -> None:
+    text = "DB pool utilization reached 100%"
+
+    async def metrics(t: dict[str, Any]) -> InvestigationOutput:
+        r = await t["get_db_pool_metrics"](service="payment-service", time_window_minutes=30)
+        refs = r["evidence_ids"][:3]
+        # Same id (same text) already stored with different content: the runner's save conflicts.
+        await platform.memory_service.save_finding(
+            agent_id="metrics_investigator", incident_id=INCIDENT_ID, service="payment-service",
+            category="metrics", observation=text, evidence_refs=refs, confidence=0.4, contradicts=[])
+        return InvestigationOutput(summary="pool saturated", findings=[FindingDraft(
+            category="metrics", observation=text, evidence_refs=refs, confidence=0.9)])
+
+    wf, _ = make_workflow(platform, approvals, clock, {prompts.METRICS: metrics})
+    final = run(wf.run(incident_payload()))
+    codes = {r["error_code"] for r in final["task_results"] if r["agent_id"] == "metrics_investigator"}
+    assert codes == {"ungrounded_output"}  # not context_unavailable / store_unavailable
+
+
 def test_rca_with_unknown_evidence_never_reaches_remedy(platform: Platform, approvals: InMemoryApprovalService, clock: FakeClock) -> None:
     from agents.outputs import RcaDraft
 

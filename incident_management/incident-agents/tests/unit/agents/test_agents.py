@@ -35,8 +35,10 @@ class Answer(BaseModel):
 class FakeChat:
     def __init__(self, *replies: AIMessage) -> None:
         self._replies = iter(replies)
+        self.bind_kwargs: list[dict[str, Any]] = []
 
-    def bind_tools(self, _tools: Any) -> "FakeChat":  # noqa: ANN401
+    def bind_tools(self, _tools: Any, **kwargs: Any) -> "FakeChat":  # noqa: ANN401
+        self.bind_kwargs.append(kwargs)
         return self
 
     async def ainvoke(self, _messages: Any) -> AIMessage:  # noqa: ANN401
@@ -75,7 +77,7 @@ def test_tool_loop_never_executes_an_undiscovered_tool(opened: Platform) -> None
 
 
 @pytest.mark.parametrize("replies,code", [
-    ([AIMessage(content="plain text")], "no_structured_answer"),
+    ([AIMessage(content="plain text")] * 3, "no_structured_answer"),
     ([tool_call("submit_final_answer", {"wrong": 1})], "invalid_structured_output"),
     ([tool_call("nope", {}, str(i)) for i in range(3)], "step_limit_exceeded"),
 ])
@@ -84,6 +86,88 @@ def test_tool_loop_failures_are_typed(replies: list[AIMessage], code: str) -> No
     with pytest.raises(ModelOutputError) as err:
         run(model.run(system_prompt="s", user_prompt="u", tools=[], output_model=Answer, max_steps=3))
     assert err.value.code == code
+
+
+class RecordingChat(FakeChat):
+    def __init__(self, *replies: AIMessage) -> None:
+        super().__init__(*replies)
+        self.seen: list[list[Any]] = []
+
+    async def ainvoke(self, messages: Any) -> AIMessage:  # noqa: ANN401
+        self.seen.append(list(messages))
+        return await super().ainvoke(messages)
+
+
+def test_plain_text_reply_is_discarded_and_the_model_is_reminded_to_call_the_answer_tool() -> None:
+    chat = RecordingChat(AIMessage(content="The root cause is Redis."), tool_call("submit_final_answer", {"text": "done"}))
+    model = LangChainReasoningModel(chat)
+    result = run(model.run(system_prompt="s", user_prompt="u", tools=[], output_model=Answer, max_steps=4))
+    assert result.output.text == "done"  # the prose was not used as the answer
+    reminder = chat.seen[1][-1]
+    assert reminder.type == "human" and "submit_final_answer" in reminder.content
+
+
+def test_format_reminders_are_bounded_and_consume_steps() -> None:
+    from llm.langchain_model import MAX_FORMAT_NUDGES
+
+    chat = RecordingChat(*[AIMessage(content="prose")] * 10)
+    model = LangChainReasoningModel(chat)
+    with pytest.raises(ModelOutputError) as err:
+        run(model.run(system_prompt="s", user_prompt="u", tools=[], output_model=Answer, max_steps=8))
+    assert err.value.code == "no_structured_answer"
+    assert len(chat.seen) == MAX_FORMAT_NUDGES + 1
+
+
+def test_reminders_cannot_exceed_the_step_limit() -> None:
+    chat = RecordingChat(*[AIMessage(content="prose")] * 10)
+    with pytest.raises(ModelOutputError) as err:
+        run(LangChainReasoningModel(chat).run(
+            system_prompt="s", user_prompt="u", tools=[], output_model=Answer, max_steps=2))
+    assert err.value.code == "step_limit_exceeded" and len(chat.seen) == 2
+
+
+def test_answer_tool_is_forced_only_on_the_last_step() -> None:
+    chat = RecordingChat(tool_call("nope", {}, "a"), tool_call("nope", {}, "b"), tool_call("submit_final_answer", {"text": "ok"}))
+    result = run(LangChainReasoningModel(chat).run(
+        system_prompt="s", user_prompt="u", tools=[], output_model=Answer, max_steps=3))
+    assert result.output.text == "ok"
+    # Steps 1-2 use the unforced binding (one bind call), step 3 forces submit_final_answer.
+    assert chat.bind_kwargs == [{}, {"tool_choice": "submit_final_answer"}]
+
+
+def test_answer_tool_is_forced_after_a_prose_reply() -> None:
+    chat = RecordingChat(AIMessage(content="prose"), tool_call("submit_final_answer", {"text": "ok"}))
+    run(LangChainReasoningModel(chat).run(
+        system_prompt="s", user_prompt="u", tools=[], output_model=Answer, max_steps=8))
+    assert chat.bind_kwargs == [{}, {"tool_choice": "submit_final_answer"}]
+
+
+def test_answer_tool_is_not_forced_while_the_model_is_still_working() -> None:
+    chat = RecordingChat(tool_call("submit_final_answer", {"text": "ok"}))
+    run(LangChainReasoningModel(chat).run(
+        system_prompt="s", user_prompt="u", tools=[], output_model=Answer, max_steps=8))
+    assert chat.bind_kwargs == [{}]
+
+
+def test_discovery_exclude_hides_a_tool_but_keeps_the_rest(opened: Platform) -> None:
+    from agents.runner import trusted_context
+
+    ctx = trusted_context(agents.METRICS, INCIDENT_ID, "simulator", "corr")
+    everything = {t.name for t in opened.discovery.discover(ctx, ("memory",))}
+    narrowed = {t.name for t in opened.discovery.discover(ctx, ("memory",), exclude=("save_agent_finding",))}
+    assert "save_agent_finding" in everything
+    assert narrowed == everything - {"save_agent_finding"}
+
+
+def test_investigator_specs_exclude_the_runner_owned_write_tools() -> None:
+    from agents.investigators import SPECS
+
+    for spec in SPECS.values():
+        assert {"save_agent_finding", "save_agent_summary"} <= set(spec.excluded_tools)
+
+
+def test_master_prompt_tells_the_model_to_plan_without_memory_lookups() -> None:
+    assert "submit_final_answer" in prompts.MASTER and "do not call memory tools" in prompts.MASTER
 
 
 # ----- Runner ----------------------------------------------------------------------------

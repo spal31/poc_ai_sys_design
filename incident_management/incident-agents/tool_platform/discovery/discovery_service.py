@@ -17,12 +17,19 @@ class ToolDiscoveryService:
         self._factory = factory
 
     def discover(
-        self, context: ToolExecutionContext, categories: Collection[str]
+        self,
+        context: ToolExecutionContext,
+        categories: Collection[str],
+        *,
+        exclude: Collection[str] = (),
     ) -> list[GatewayTool]:
-        """Agent identity and environment come from the trusted context, not the caller."""
+        """Agent identity and environment come from the trusted context, not the caller.
+
+        `exclude` only narrows the offer (a tool the runner performs itself); policy still decides access."""
         return [
             self._factory.create_gateway_wrapper(tool.metadata, tool.input_model, context)
             for tool in self._registry.list_tools()
             if tool.metadata.category in categories
+            and tool.metadata.name not in exclude
             and self._policy.can_discover(context.agent_id, context.environment, tool.metadata)
         ]

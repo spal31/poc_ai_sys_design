@@ -8,7 +8,7 @@ from contracts.findings import AgentFinding, FindingCategory, ValidationStatus
 from contracts.rca import RcaReport
 from guardrails.agent_output_guardrail import AgentOutputGuardrail, ValidationReport
 from guardrails.redaction import redact_text
-from memory.errors import FindingRejectedError
+from memory.errors import FindingRejectedError, VersionConflictError
 from memory.protocols import ActiveMemoryStore
 from memory.schemas import VersionedText
 
@@ -65,11 +65,25 @@ class MemoryService:
         if not report.valid:
             raise FindingRejectedError(report.issues)
         validated = draft.model_copy(update={"validation_status": ValidationStatus.VALIDATED})
-        stored = await self._active.put_finding(validated)
+        try:
+            stored = await self._active.put_finding(validated)
+        except VersionConflictError:
+            # Same id = same incident, agent, category and text. A model that saves through the
+            # tool and again in its final answer writes the same finding at a later clock time.
+            return await self._stored_duplicate(validated)
         await self._active.append_event(
             incident_id, "finding_saved", {"finding_id": stored.finding_id, "agent_id": agent_id}
         )
         return stored
+
+    async def _stored_duplicate(self, finding: AgentFinding) -> AgentFinding:
+        """The stored finding if it differs from `finding` only in `created_at`, else the conflict."""
+        for existing in await self._active.list_findings(finding.incident_id):
+            if existing.finding_id != finding.finding_id:
+                continue
+            if existing.model_copy(update={"created_at": finding.created_at}) == finding:
+                return existing
+        raise VersionConflictError("A different finding already exists with this id.")
 
     async def save_agent_summary(
         self, *, agent_id: str, incident_id: str, text: str, expected_version: int

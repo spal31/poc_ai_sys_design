@@ -308,7 +308,7 @@ $env:LANGFUSE_SECRET_KEY = "sk-lf-..."
 $env:LANGFUSE_BASE_URL = "https://cloud.langfuse.com"   # US region: https://us.cloud.langfuse.com
 ```
 
-Use a tool-calling model such as `gpt-4.1` or `gpt-4o`. The code forces `temperature=0`, which some reasoning models (o-series, gpt-5) reject. Without `AGENTS_TRACING_ENABLED=true` the run works but sends nothing to Langfuse.
+Use a tool-calling model such as `gpt-4.1` or `gpt-4o`. The code sets `temperature=0`, except for gpt-5 and o-series models, which reject it and get the provider default. Without `AGENTS_TRACING_ENABLED=true` the run works but sends nothing to Langfuse.
 
 **4. Run.**
 

@@ -16,6 +16,11 @@ from llm.protocol import ModelOutputError, ModelRun, ModelTransientError, T, Too
 from observability import NOOP_TRACER, Tracer
 
 ANSWER_TOOL = "submit_final_answer"
+MAX_FORMAT_NUDGES = 2
+_FORMAT_REMINDER = (
+    "Your last reply contained no tool call, so it was discarded. Reply only by calling a tool. "
+    f"When you have enough evidence, call {ANSWER_TOOL} with your structured answer."
+)
 
 _TRANSIENT_STATUS = frozenset({408, 409, 429})
 _TRANSIENT_NAMES = frozenset({
@@ -37,13 +42,24 @@ def is_transient_provider_error(err: BaseException) -> bool:
     return type(err).__name__ in _TRANSIENT_NAMES
 
 
+_NO_TEMPERATURE_PREFIXES = ("gpt-5", "o1", "o3", "o4")
+
+
+def _accepts_temperature(model: str) -> bool:
+    """GPT-5 and o-series reasoning models reject a `temperature` parameter."""
+    name = model.split(":", 1)[-1].lower()
+    return not name.startswith(_NO_TEMPERATURE_PREFIXES)
+
+
 def build_chat_model(model: str | None) -> Any:  # noqa: ANN401 - provider-specific type
     """Create a chat model from `provider:model`. Provider SDKs read their own API keys."""
     if not model:
         raise ModelOutputError("llm_not_configured")
     from langchain.chat_models import init_chat_model
 
-    return init_chat_model(model, temperature=0)
+    if _accepts_temperature(model):
+        return init_chat_model(model, temperature=0)
+    return init_chat_model(model)
 
 
 class LangChainReasoningModel:
@@ -74,18 +90,34 @@ class LangChainReasoningModel:
             description="Submit the final structured answer. Call exactly once when done.",
             args_schema=output_model,
         )
-        bound = self._chat_model.bind_tools([*(t.to_langchain() for t in tools), answer_tool])
+        all_tools = [*(t.to_langchain() for t in tools), answer_tool]
+        bound = self._chat_model.bind_tools(all_tools)
+        forced: Any = None  # bound lazily: the provider must be forced to call the answer tool
         messages: list[Any] = [SystemMessage(system_prompt), HumanMessage(user_prompt)]
         evidence: set[str] = set()
         calls = 0
+        nudges = 0
         injection = False
 
         for step in range(1, max_steps + 1):
-            reply = await self._generate(bound, messages, step, prompt_ref)
+            # The last step, and any step after a prose reply, must be the answer: a model that
+            # keeps calling tools or writing prose would otherwise end with no answer at all.
+            if step == max_steps or nudges > 0:
+                if forced is None:
+                    forced = self._chat_model.bind_tools(all_tools, tool_choice=ANSWER_TOOL)
+                reply = await self._generate(forced, messages, step, prompt_ref)
+            else:
+                reply = await self._generate(bound, messages, step, prompt_ref)
             messages.append(reply)
             tool_calls = list(getattr(reply, "tool_calls", None) or [])
             if not tool_calls:
-                raise ModelOutputError("no_structured_answer")
+                # Models sometimes end with prose. Remind them of the contract a bounded
+                # number of times; the reply is never used as an answer.
+                nudges += 1
+                if nudges > MAX_FORMAT_NUDGES:
+                    raise ModelOutputError("no_structured_answer")
+                messages.append(HumanMessage(_FORMAT_REMINDER))
+                continue
             for call in tool_calls:
                 if call["name"] == ANSWER_TOOL:
                     try:

@@ -34,6 +34,7 @@ class AgentSpec:
     agent_id: str
     system_prompt: str
     tool_categories: Collection[str]
+    excluded_tools: Collection[str] = ()
 
 
 def trusted_context(
@@ -184,7 +185,7 @@ class AgentRunner:
                 spec.agent_id, incident_id, metadata.environment, correlation_id or trace
             )
             execution_id = context.execution_id
-            tools = self._platform.discovery.discover(context, spec.tool_categories)
+            tools = self._platform.discovery.discover(context, spec.tool_categories, exclude=spec.excluded_tools)
             try:
                 run = await asyncio.wait_for(
                     self._model.run(

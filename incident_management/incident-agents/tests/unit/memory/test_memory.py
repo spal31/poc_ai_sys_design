@@ -55,6 +55,30 @@ def test_finding_save_is_idempotent(opened: Platform) -> None:
     assert len(run(opened.active.list_findings(INCIDENT_ID))) == 1
 
 
+def test_repeated_save_at_a_later_time_returns_the_stored_finding(opened: Platform, clock: FakeClock) -> None:
+    evidence_id = seed_evidence(opened)
+    first = save(opened, evidence_id)
+    clock.advance(seconds=5)
+    again = run(opened.memory_service.save_finding(
+        agent_id=agents.METRICS, incident_id=INCIDENT_ID, service="payment-api", category="metrics",
+        observation="DB pool at 100%", evidence_refs=[evidence_id], confidence=0.9, contradicts=[]))
+    assert again.finding_id == first["data"]["finding_id"]
+    stored = run(opened.active.list_findings(INCIDENT_ID))
+    assert len(stored) == 1 and stored[0].created_at == again.created_at
+    events = [e for e in run(opened.active.list_events(INCIDENT_ID, 100)) if e.event_type == "finding_saved"]
+    assert len(events) == 1  # a duplicate save does not log a second event
+
+
+def test_same_finding_id_with_different_content_still_conflicts(opened: Platform, clock: FakeClock) -> None:
+    evidence_id = seed_evidence(opened)
+    save(opened, evidence_id)
+    clock.advance(seconds=5)
+    with pytest.raises(VersionConflictError):
+        run(opened.memory_service.save_finding(
+            agent_id=agents.METRICS, incident_id=INCIDENT_ID, service="payment-api", category="metrics",
+            observation="DB pool at 100%", evidence_refs=[evidence_id], confidence=0.4, contradicts=[]))
+
+
 def test_finding_secrets_redacted(opened: Platform) -> None:
     save(opened, seed_evidence(opened), observation="connection used password=hunter2")
     assert "hunter2" not in run(opened.active.list_findings(INCIDENT_ID))[0].observation

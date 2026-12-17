@@ -9,15 +9,24 @@ from agents.result import FailureCode
 from agents.runner import AgentRunner, AgentSpec
 from bootstrap import Platform
 from contracts.plan import CATEGORY_BY_AGENT, AgentTaskResult, InvestigationTask
-from memory.errors import FindingRejectedError, MemoryStoreError, MemoryUnavailableError
+from memory.errors import (
+    CapacityExceededError,
+    FindingRejectedError,
+    MemoryStoreError,
+    MemoryUnavailableError,
+    VersionConflictError,
+)
 
+# The runner persists findings and the summary after validating them against this run's
+# evidence, so the model is not offered these write tools (two writers caused id conflicts).
+_RUNNER_OWNED_TOOLS = ("save_agent_finding", "save_agent_summary")
 _CATEGORIES = {
     "metrics_investigator": ("metrics", "memory"),
     "logs_investigator": ("logs", "memory"),
     "infrastructure_analyst": ("infrastructure", "memory"),
 }
 SPECS = {
-    agent: AgentSpec(agent, prompts.INVESTIGATOR_BY_AGENT[agent], cats)
+    agent: AgentSpec(agent, prompts.INVESTIGATOR_BY_AGENT[agent], cats, excluded_tools=_RUNNER_OWNED_TOOLS)
     for agent, cats in _CATEGORIES.items()
 }
 
@@ -72,9 +81,11 @@ class InvestigatorAgent:
                     confidence=draft.confidence,
                     contradicts=draft.contradicts,
                 )
-            except FindingRejectedError:
+            except (FindingRejectedError, VersionConflictError):
+                # Rejected, or a different finding already holds this id (first write wins):
+                # neither is a store outage, so it must not escape as one.
                 continue
-            except MemoryUnavailableError:
+            except (MemoryUnavailableError, CapacityExceededError):
                 return outcome("failed", FailureCode.CONTEXT_UNAVAILABLE.value)
             saved.append(finding.finding_id)
         if not saved:

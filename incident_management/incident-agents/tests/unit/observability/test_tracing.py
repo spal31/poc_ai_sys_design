@@ -87,7 +87,7 @@ def test_agent_span_records_versions_and_failures(approvals: InMemoryApprovalSer
     model = ScriptedModel({**happy_handlers(platform), prompts.METRICS: liar})
     run(IncidentWorkflow(WorkflowDeps(platform, model, approvals, clock)).run(incident_payload()))
     span = tracer.named("agent:master_agent")[0]
-    assert span.metadata["prompt_version"] == "1.0" and span.metadata["status"] == "success"
+    assert span.metadata["prompt_version"] == "1.1" and span.metadata["status"] == "success"
     assert any(s.metadata.get("status") == "success" and s.metadata.get("context_profile_version") for s in tracer.named("agent:"))
     metrics_node = tracer.named("node:investigate")
     assert any(r.get("error_code") == "ungrounded_output"
@@ -276,8 +276,10 @@ class FakeChat:
 
     def __init__(self, *replies: AIMessage) -> None:
         self._replies = iter(replies)
+        self.bind_kwargs: list[dict[str, Any]] = []
 
-    def bind_tools(self, _tools: Any) -> "FakeChat":  # noqa: ANN401
+    def bind_tools(self, _tools: Any, **kwargs: Any) -> "FakeChat":  # noqa: ANN401
+        self.bind_kwargs.append(kwargs)
         return self
 
     async def ainvoke(self, _messages: Any) -> AIMessage:  # noqa: ANN401
