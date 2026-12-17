@@ -93,6 +93,7 @@ class Platform:
     simulation: SimulationLedger
     remediation: RemediationAdapter
     metrics: MetricsAdapter
+    telemetry: TelemetryCatalog
     action_policy: ActionPolicyEngine
     tracer: Tracer
     prompts: PromptProvider
@@ -234,6 +235,7 @@ def build_platform(
         simulation=simulation,
         remediation=remediation,
         metrics=metrics_adapter,
+        telemetry=catalog,
         action_policy=action_policy,
         tracer=active_tracer,
         prompts=prompts,

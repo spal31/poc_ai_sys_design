@@ -8,10 +8,10 @@ AI-assisted root cause analysis (RCA) and remediation for a payments system. The
 |---|---|
 | [`incident-simulator/`](incident-simulator/) | Implemented |
 | [`incident-ingestion/`](incident-ingestion/) | Alert adapters implemented (Prometheus Alertmanager and Elasticsearch/Kibana payloads normalized to `CanonicalIncident`). Service layer (validation, normalization, enrichment), HTTP API (webhook + incident queries) and the transactional outbox relay (PostgreSQL → Kafka `incident.signals`) implemented |
-| [`incident-agents/`](incident-agents/) | Platform layer (guardrails, tool gateway, memory, context engine), Master/Metrics/Logs/Infrastructure/RCA/Remedy agents, LangGraph workflow with human-approval interrupt, executor and recovery verifier. Tested only with a scripted fake model; no real-LLM run yet. Optional Langfuse tracing and prompt management |
+| [`incident-agents/`](incident-agents/) | Platform layer (guardrails, tool gateway, memory, context engine), Master/Metrics/Logs/Infrastructure/RCA/Remedy agents, LangGraph workflow with human-approval interrupt, executor and recovery verifier. Kafka consumer (`intake/`) that starts a run for each ingested firing incident. Tested only with a scripted fake model and a fake consumer; no real-LLM or real-broker run yet. Optional Langfuse tracing and prompt management |
 | [`incident-agents-eval/`](incident-agents-eval/) | Not started (CLAUDE.md only) |
 
-Test results at the last check: simulator 25 passed, ingestion 405 passed (6 skipped, need PostgreSQL), agents 337 passed (1 skipped, needs symlinks).
+Test results at the last check: simulator 25 passed, ingestion 405 passed (6 skipped, need PostgreSQL), agents 349 passed (1 skipped, needs symlinks).
 
 ## Getting started
 
@@ -23,8 +23,9 @@ Prerequisites: Python 3.13+, Docker, Git Bash (for the `docker compose exec` and
 4. **Simulator live mode** with Prometheus, Alertmanager, Elasticsearch and Kibana. [Live mode](#live-mode), then [End-to-end](#end-to-end-simulated-incidents--kafka) to push the alerts through ingestion into Kafka.
 5. **Agent tests** (no LLM needed). [Running the agents' tests](#running-the-agents-tests).
 6. **Agents with a real LLM and Langfuse traces.** [Running the agents with a real LLM](#running-the-agents-with-a-real-llm-and-langfuse-traces).
+7. **Agents fed from Kafka.** [Running the agents from Kafka](#running-the-agents-from-kafka), after steps 3 and 4.
 
-Steps 5 and 6 are independent of Docker. The agents read the simulator's committed `sample-output/`, and there is no Kafka consumer feeding them yet.
+Steps 5 and 6 are independent of Docker. The agents read the simulator's committed `sample-output/`. Step 7 needs the Kafka and ingestion setup from step 3.
 
 ## Incident simulator
 
@@ -275,7 +276,7 @@ No network, Redis, PostgreSQL or LLM is needed. Run from `incident-agents/`:
 
 ```bash
 python -m pip install -r requirements-dev.txt
-python -m pytest -q                                          # all tests: 337 passed, 1 skipped
+python -m pytest -q                                          # all tests: 349 passed, 1 skipped
 python -m pytest tests/integration -v                        # INC-1001 end to end + prompt-injection test
 python -m pytest tests/unit/workflow tests/unit/agents -v    # workflow and agent rules
 ```
@@ -329,4 +330,39 @@ $env:AGENTS_PROMPT_SOURCE = "langfuse"; $env:AGENTS_PROMPT_LABEL = "staging"; py
 
 Promoting a version to `production` is a manual step in the Langfuse UI.
 
-Not implemented yet: Redis/PostgreSQL stores, the traces tool, the Kafka consumer of `incident.signals`, approver authentication and a durable approval pause. See the Known gaps in the agents CLAUDE.md.
+### Running the agents from Kafka
+
+[`incident-agents/scripts/consume_signals.py`](incident-agents/scripts/consume_signals.py) reads `incident.signals`, the topic ingestion's outbox relay publishes to, and runs each firing incident through the same workflow as `run_incident.py`. It has only been tested with a fake consumer, not against a real broker or a real LLM.
+
+```
+webhook ─► ingestion ─► outbox_events ─► outbox worker ─► Kafka incident.signals ─► consume_signals.py ─► workflow
+```
+
+**1. Bring up ingestion** (steps 1-5 of [Running the ingestion service](#running-the-ingestion-service): PostgreSQL, Kafka, tables and topic, outbox worker, API). The consumer needs the topic and the relay; it does not need the API unless you want to send test alerts.
+
+**2. Configure the agents.** Install and set the model as in [Running the agents with a real LLM](#running-the-agents-with-a-real-llm-and-langfuse-traces) (`pip install -r requirements.txt` now also installs `kafka-python`). Optional settings, all with local defaults:
+
+| Variable | Default |
+|---|---|
+| `AGENTS_KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` |
+| `AGENTS_SIGNALS_TOPIC` | `incident.signals` |
+| `AGENTS_CONSUMER_GROUP` | `incident-agents` |
+
+**3. Run** from `incident-agents/` (terminal 3, next to the ingestion terminals):
+
+```powershell
+python scripts/consume_signals.py
+```
+
+Then send an alert through the ingestion webhook (step 7 of the ingestion section) or start the simulator's live mode ([End-to-end](#end-to-end-simulated-incidents--kafka)). Ctrl+C stops the consumer after the current message. The consumer group starts from the earliest offset, so the first run also processes alerts already in the topic.
+
+How it behaves:
+
+- **Which events run.** Only `signal.received` events whose status is `firing`. Resolved notifications are skipped. Malformed, unsupported-version or unknown-alert events are logged and skipped (a rejected event is not retried).
+- **Telemetry is simulated.** The agents can only read simulator data, so the alert name picks the scenario: `DbConnectionPoolExhausted` → `db-pool-exhaustion`, `RedisMemoryExhausted` → `redis-memory-exhaustion`. Any other alert is rejected with `no_telemetry`. The platform clock is simulated just after the sample window, as in `run_incident.py`. The remediation executor only simulates.
+- **Duplicates.** Ingestion delivers at least once, so the consumer ignores a repeated `event_id`, and the workflow refuses a second run for the same incident id. The `event_id` set is in memory, so after a restart only the workflow check applies.
+- **Approval.** A run that proposes a remediation stops at the approval step. The consumer logs `incident <id> awaits approval, plan_hash=...` and never approves. There is no approval API yet, so a paused run stays pending until code calls `workflow.resume`. In this process the pause is held in memory and is lost when the consumer stops.
+- **Errors.** If handling a message raises, the error is logged and the offset is committed anyway, so one bad event cannot block the partition. The event is not retried.
+- **Cost.** Each firing incident makes several minutes of model calls. There is no token or cost budget, so watch your provider usage when the simulator's live mode is raising alerts.
+
+Not implemented yet: Redis/PostgreSQL stores, the traces tool, an approval API and approver authentication, a durable approval pause, retry or dead-lettering of failed messages from Kafka, and telemetry for alerts other than the two simulator scenarios. See the Known gaps in the agents CLAUDE.md.

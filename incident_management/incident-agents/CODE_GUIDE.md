@@ -2,7 +2,7 @@
 
 This guide explains every package in `incident-agents/` (tests excluded), how a request flows through it, and how the modules depend on each other. For commands, settings and the rules the code enforces see [CLAUDE.md](CLAUDE.md). For agent rules see [../.claude/rules/agents.md](../.claude/rules/agents.md).
 
-**What exists today.** Two layers. The deterministic *platform layer*: guardrails, a tool gateway with tools, active and durable memory, and a context builder. On top of it, the *agent layer*: Master, Metrics, Logs, Infrastructure, RCA and Remedy agents, a LangChain tool-loop model wrapper, a LangGraph workflow with a human-approval pause, a separate remediation executor, a recovery verifier, an optional Langfuse tracing layer and optional Langfuse prompt management. The agent layer has only been run against a scripted fake model in tests, never a real LLM. Stores, the sandbox and the executor's target are in-process simulations behind interfaces, so real Redis and PostgreSQL implementations can replace them.
+**What exists today.** Two layers. The deterministic *platform layer*: guardrails, a tool gateway with tools, active and durable memory, and a context builder. On top of it, the *agent layer*: Master, Metrics, Logs, Infrastructure, RCA and Remedy agents, a LangChain tool-loop model wrapper, a LangGraph workflow with a human-approval pause, a separate remediation executor, a recovery verifier, an optional Langfuse tracing layer and optional Langfuse prompt management. An *intake layer* (`intake/`) feeds the workflow from the Kafka topic `incident.signals`. The agent layer has only been run against a scripted fake model in tests, never a real LLM. Stores, the sandbox and the executor's target are in-process simulations behind interfaces, so real Redis and PostgreSQL implementations can replace them.
 
 **The core idea.** The LLM only *requests* things. Deterministic code decides what is allowed, what context the model sees and what gets stored. Nothing the model writes can change its own identity, scope or permissions.
 
@@ -56,6 +56,7 @@ llm ◄── agents ◄── workflow ──► executor, verification
 observability ◄── (bootstrap, agents, llm, workflow)   [imports only guardrails.redaction and the audit types]
          (agents, executor, verification and workflow import bootstrap's `Platform`)
 prompt_management ◄── (bootstrap, agents)   [imports nothing from this project, except its sync CLI]
+intake ──► workflow, guardrails, tool_platform (telemetry catalog)   [nothing imports intake; only scripts/consume_signals.py wires it]
 ```
 
 | Package | Imports from | Never imports |
@@ -72,6 +73,7 @@ prompt_management ◄── (bootstrap, agents)   [imports nothing from this pro
 | `observability` | `guardrails.redaction`, `tool_platform.gateway.audit_service` | `agents`, `workflow`, `memory` |
 | `executor`, `verification` | `bootstrap`, `contracts`, `tool_platform`, `memory.errors` | `agents`, `llm` (so no LLM can reach them) |
 | `workflow` | everything above | n/a (top of the stack) |
+| `intake` | `guardrails` (inventory), `tool_platform.adapters.telemetry_source`, `workflow.state`; `kafka` only in `kafka_source.py`, imported lazily | `agents`, `llm`, anything from incident-ingestion (the event contract is parsed as plain JSON) |
 | `config` | nothing | n/a (the only module that reads environment variables) |
 
 Because `guardrails` and `memory` depend only on interfaces (`Protocol`s) such as `EvidenceLookup`, `ApprovalStore` and `ActiveMemoryStore`, any store can be swapped without touching its callers.
@@ -274,12 +276,24 @@ Rules: a remote prompt must keep the `<untrusted_data>` rule, stay under 20000 c
 | `state.py` | `IncidentWorkflowState` (ids, statuses, small dicts; `task_results` and `errors` use list reducers) and `IncidentStatus` (plain string constants so checkpoints hold JSON-safe values). |
 | `graph.py` | `IncidentWorkflow`: builds and compiles the graph; `run(payload)` (the thread is the incident id; invalid ids are refused and a redelivered incident returns its existing state) and `resume(thread_id, approved, approved_by, plan_hash)` (the hash must echo the one shown in the interrupt). `WorkflowDeps` bundles the platform, model, approval issuer and clock. `ApprovalIssuer` is the protocol the human-approval layer implements. |
 
+### `intake/` — Kafka signals to workflow runs
+
+Turns events that incident-ingestion's outbox relay publishes to `incident.signals` into workflow runs. Nothing else imports it.
+
+| File | What it does |
+|---|---|
+| `signals.py` | `SignalMapper.map(raw)` parses the envelope (`schema_version` 1, `event_id`, `event_type`, `signal_id`, `payload`) as plain JSON and builds the payload the workflow's input guardrail validates. Raises `SignalSkipped` for events that need no run (other event types, `resolved` status) and `SignalRejected(code)` for ones that cannot run (`malformed_envelope`, `unsupported_schema_version`, `invalid_payload`, `invalid_incident_id`, `no_telemetry`). `ALERT_SCENARIOS` maps an alert name (`DbConnectionPoolExhausted`, `RedisMemoryExhausted`) to a simulator `sample-output` scenario. The investigation window comes from that scenario's `manifest.json` timeline, and `ground_truth.json` is never read. Priority comes from the canonical `priority`, else from `severity`, else `P3`. A service that is not in the topology falls back to the scenario's default service (`payment-service`). |
+| `processor.py` | `SignalProcessor.process(raw)`: map, drop a repeated `event_id` (bounded in-memory set, remembered only after the run), register the incident's telemetry directory on `TelemetryCatalog`, then call `workflow.run`. Returns a `SignalOutcome`: `completed`, `awaiting_approval`, `escalated`, `duplicate`, `skipped` or `rejected`. It never approves: a run at the approval interrupt stays pending and its plan hash is logged. |
+| `kafka_source.py` | The only module that imports `kafka`. `build_consumer(settings)` makes a `KafkaConsumer` with manual commits, `max_poll_records=1` and a raised `max_poll_interval_ms`, because a run calls an LLM. `consume(consumer, processor)` polls in a worker thread, processes one record, then commits. If handling raises, the error is logged and the offset is still committed so one bad event cannot block its partition. |
+
+`scripts/consume_signals.py` wires it: settings, `build_platform` with no scenarios registered up front, the workflow, a `SignalMapper`, a `SignalProcessor` and the consume loop. Ctrl+C stops it after the current message.
+
 ### Top-level files
 
 | File | What it does |
 |---|---|
-| `config.py` | `PlatformSettings`, validated, read from `AGENTS_<FIELD>` variables. The only place that reads the environment. Agent-layer fields: `llm_model`, `agent_run_timeout_seconds`, `max_agent_steps`, `max_agent_attempts`, `max_investigation_rounds`, `max_remedy_attempts`, `recovery_max_pool_utilization_percent`, `tracing_enabled`, `tracing_capture_content`, `tracing_environment`, `prompt_source` (`local`/`langfuse`), `prompt_label` (not `latest`), `approval_wait_seconds`, `prompt_cache_ttl_seconds`, `prompt_fetch_timeout_seconds`, `prompt_name_prefix`. |
-| `bootstrap.py` | `build_platform(...)` creates and connects every component and returns a `Platform` (which also exposes `metrics`, for the verifier only, `action_policy`, `tracer` and `prompts`). Optional arguments `tracer=`, `prompt_provider=` and `prompt_version=` override what settings would build. The approval service is passed in and is deliberately not part of `Platform`. `seed_runbooks` loads runbooks. |
+| `config.py` | `PlatformSettings`, validated, read from `AGENTS_<FIELD>` variables. The only place that reads the environment. Agent-layer fields: `llm_model`, `agent_run_timeout_seconds`, `max_agent_steps`, `max_agent_attempts`, `max_investigation_rounds`, `max_remedy_attempts`, `recovery_max_pool_utilization_percent`, `tracing_enabled`, `tracing_capture_content`, `tracing_environment`, `prompt_source` (`local`/`langfuse`), `prompt_label` (not `latest`), `approval_wait_seconds`, `prompt_cache_ttl_seconds`, `prompt_fetch_timeout_seconds`, `prompt_name_prefix`. Intake fields: `kafka_bootstrap_servers`, `signals_topic`, `consumer_group`. |
+| `bootstrap.py` | `build_platform(...)` creates and connects every component and returns a `Platform` (which also exposes `metrics`, for the verifier only, `telemetry`, the catalog that intake registers each ingested incident in, `action_policy`, `tracer` and `prompts`). Optional arguments `tracer=`, `prompt_provider=` and `prompt_version=` override what settings would build. The approval service is passed in and is deliberately not part of `Platform`. `seed_runbooks` loads runbooks. |
 
 ## How things flow
 
@@ -292,6 +306,13 @@ Rules: a remote prompt must keep the `<untrusted_data>` rule, stay under 20000 c
 ### 2. A new incident
 
 `IncidentInputGuardrail.validate` checks the payload. The caller then stores the result with `active.put_metadata`. Duplicates are detected because the metadata already exists.
+
+A signal from Kafka reaches this step through `intake/`: ingestion writes the incident and an outbox event in one transaction, the outbox relay publishes it to `incident.signals`, and `consume_signals.py` hands each message to `SignalProcessor`, which maps it to the same payload and calls `workflow.run`.
+
+```
+incident.signals ─► consume (1 record, commit after) ─► SignalMapper ─► dedupe event_id
+   ─► TelemetryCatalog.register(incident_id, scenario dir) ─► IncidentWorkflow.run ─► (approval interrupt: left pending)
+```
 
 ### 3. Before an agent runs: building context
 
@@ -393,6 +414,8 @@ Failure handling common to every node: a memory-store outage sets `halted` and e
 | A prompt in `agents/prompts.py` | Bump `PROMPT_VERSION` and add the agent to `DEFAULTS` (tests check every default passes `validate_prompt_text`). `ScriptedModel` keys its handlers by prompt text, so update the fakes too. Run `python -m prompt_management` to see the Langfuse drift. |
 | A graph node or route in `workflow/graph.py` | The lifecycle statuses and the workflow tests. Keep route names equal to node names. |
 | A span, score or metadata key | `tests/unit/observability`. Keep metadata structural; never put payload text or secrets in it. |
+| The ingestion event envelope or `CanonicalIncident` fields | `intake/signals.py` (it parses them as plain JSON, so no import catches the change) and `tests/unit/intake`. |
+| `ALERT_SCENARIOS` | Which alerts can be investigated; any other alert name is rejected as `no_telemetry`. |
 | A limit in `config.py` | Retries, rounds and timeouts; tests that assert attempt counts read these from `platform.settings`. |
 
 ## Adding things
@@ -400,6 +423,7 @@ Failure handling common to every node: a memory-store outage sets `halted` and e
 - **A tool:** add input and output models and a handler in the matching `tools/*_tools.py`, using `tool_metadata(...)` with an explicit agent list. Add gateway tests for an unauthorized agent, invalid arguments and (for telemetry) injection text.
 - **An agent context profile:** add it to `DEFAULT_PROFILES`. Every retrieval type must exist in the two retrievers.
 - **An agent:** add its output model, prompt and a class in `agents/` that uses `AgentRunner` with an `AgentSpec` (agent id, prompt, tool categories). Add a context profile and tool permissions, validate its output in code, then add a graph node and route. Test with `ScriptedModel`.
+- **Run from Kafka:** start the infrastructure and ingestion's outbox relay, then `python scripts/consume_signals.py` with `AGENTS_LLM_MODEL` set. To support another alert, add it to `ALERT_SCENARIOS` with a simulator scenario that has `sample-output` telemetry.
 - **A real model:** build it with `build_chat_model(settings.llm_model)`, wrap it in `LangChainReasoningModel(chat, platform.tracer)` and pass it as `WorkflowDeps.model`.
 - **Langfuse prompts on:** set `AGENTS_PROMPT_SOURCE=langfuse` and the SDK's `LANGFUSE_*` variables, run `python -m prompt_management --apply` once to create `staging` versions, then promote the ones you want to the `production` label in Langfuse (or set `AGENTS_PROMPT_LABEL`).
 - **Tracing on:** set `AGENTS_TRACING_ENABLED=true` and the Langfuse SDK's `LANGFUSE_*` variables; call `platform.tracer.flush()` before a short-lived process exits.
@@ -407,16 +431,16 @@ Failure handling common to every node: a memory-store outage sets `halted` and e
 
 ## Tests
 
-`pytest` runs everything from this folder with no network, Redis, PostgreSQL or LLM (337 tests at the time of writing). Fixtures in `tests/conftest.py` build a full `Platform` over the simulator's `db-pool-exhaustion` sample output with a fake clock. `tests/integration/test_inc_1001_e2e.py` walks the whole incident (investigation, RCA, approval, remediation, consolidation). `tests/unit/test_review_regressions.py` pins the fixes from the code reviews.
+`pytest` runs everything from this folder with no network, Redis, PostgreSQL or LLM (349 tests at the time of writing). Fixtures in `tests/conftest.py` build a full `Platform` over the simulator's `db-pool-exhaustion` sample output with a fake clock. `tests/integration/test_inc_1001_e2e.py` walks the whole incident (investigation, RCA, approval, remediation, consolidation). `tests/unit/test_review_regressions.py` pins the fixes from the code reviews.
 
-Review-fix regression tests (`tests/unit/workflow/test_review_fixes.py`) cover partial evidence with a failed infrastructure task, store outages, approval binding/approver/deadline, one run per incident, provider-error classification and secret hygiene, tool-result escaping, the executor's malformed-result guard and the prompt-label guards. Prompt-management tests (`tests/unit/prompts/test_prompt_management.py`) cover validation, the Langfuse provider's arguments and every fallback path, the runner using remote versus local text, prompt metadata on spans, generation linking, platform wiring and the sync command's governance (dry run, `staging` only, no `production`, no overwrite). Tracing tests (`tests/unit/observability/test_tracing.py`) cover the span tree and parents, session and scores, the interrupt not being an error, content off by default, redaction and the size cap, the Langfuse adapter against a fake client, a broken client not breaking the workflow, audit fail-closed behaviour, and generation spans. Agent-layer tests: `tests/fakes.py` has `ScriptedModel` (runs real tool calls through the Gateway, records evidence like the real loop) and `happy_handlers` for INC-1001. `tests/unit/agents/test_agents.py` covers the LangChain tool loop (using a fake chat model), the runner's retry, timeout and fail-closed behaviour, plan validation, the executor and the verifier. `tests/unit/workflow/test_workflow.py` runs the whole graph: the full INC-1001 path with approval, rejected and expired approvals, an agent identity as approver, a fallback plan, fabricated evidence, an ungrounded RCA, blocked, unknown and out-of-range actions, a fix too small to verify, and an invalid incident.
+Review-fix regression tests (`tests/unit/workflow/test_review_fixes.py`) cover partial evidence with a failed infrastructure task, store outages, approval binding/approver/deadline, one run per incident, provider-error classification and secret hygiene, tool-result escaping, the executor's malformed-result guard and the prompt-label guards. Prompt-management tests (`tests/unit/prompts/test_prompt_management.py`) cover validation, the Langfuse provider's arguments and every fallback path, the runner using remote versus local text, prompt metadata on spans, generation linking, platform wiring and the sync command's governance (dry run, `staging` only, no `production`, no overwrite). Tracing tests (`tests/unit/observability/test_tracing.py`) cover the span tree and parents, session and scores, the interrupt not being an error, content off by default, redaction and the size cap, the Langfuse adapter against a fake client, a broken client not breaking the workflow, audit fail-closed behaviour, and generation spans. Intake tests (`tests/unit/intake/test_intake.py`) cover envelope mapping, the service and priority fallbacks, skipped and rejected events never reaching the workflow, a redelivered `event_id` running once, escalation and pending-approval outcomes, the real workflow reaching the approval gate from an ingested event with nothing applied, and the consume loop committing every message even when handling fails. This test directory has no `__init__.py`, like the other test directories, so it does not shadow the `intake` package. Agent-layer tests: `tests/fakes.py` has `ScriptedModel` (runs real tool calls through the Gateway, records evidence like the real loop) and `happy_handlers` for INC-1001. `tests/unit/agents/test_agents.py` covers the LangChain tool loop (using a fake chat model), the runner's retry, timeout and fail-closed behaviour, plan validation, the executor and the verifier. `tests/unit/workflow/test_workflow.py` runs the whole graph: the full INC-1001 path with approval, rejected and expired approvals, an agent identity as approver, a fallback plan, fabricated evidence, an ungrounded RCA, blocked, unknown and out-of-range actions, a fix too small to verify, and an invalid incident.
 
 ## Not built yet
 
 - A run with a real LLM, and any evaluation (`eval/` is empty); prompts are untested against a real model.
 - Real Redis and PostgreSQL stores; the workflow checkpointer defaults to in-memory.
 - A live Langfuse run (tracing and prompts are only tested against fakes or the credential-less SDK), Langfuse evaluations and datasets, prompt variables and chat prompts, one trace across the approval pause, a traces tool, an authenticated approval service, and per-execution concurrency limits.
-- An entry point that runs an incident end to end, and a Kafka consumer of `incident.signals`.
+- Kafka intake is built (`intake/`), but it has only run against a fake consumer. It has no real broker test and does not retry a failed message. Its dedupe set is in memory, so after a restart only the workflow's one-run-per-incident check protects against a redelivery. Ingested alerts are investigated against simulator sample data chosen by alert name, not live telemetry. A run paused for approval can only be resumed by code that calls `workflow.resume`, because there is no approval API.
 - Master does not save an orchestration summary; Remedy cannot call `save_remediation_plan` or `request_human_approval` as tools (the workflow does those steps).
 - Verification only models the pool-size config change; restart and scale actions fail closed.
 - Ruff, a type checker and the specialist code reviews have not been run on the agent layer.

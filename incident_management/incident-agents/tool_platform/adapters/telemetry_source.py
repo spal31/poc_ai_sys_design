@@ -20,6 +20,10 @@ class TelemetryCatalog:
     def __init__(self, scenario_dirs: Mapping[str, Path]) -> None:
         self._dirs = {incident: path.resolve() for incident, path in scenario_dirs.items()}
 
+    def register(self, incident_id: str, directory: Path) -> None:
+        """Trusted startup/intake code only: maps a newly ingested incident to its telemetry directory."""
+        self._dirs[incident_id] = directory.resolve()
+
     def metrics_path(self, incident_id: str) -> Path:
         return self._resolve(incident_id, _METRICS_FILE)
 

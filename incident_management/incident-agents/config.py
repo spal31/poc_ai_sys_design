@@ -27,6 +27,9 @@ class PlatformSettings(BaseModel):
     model_window_tokens: int = Field(default=32_000, gt=1000, le=2_000_000)
     instruction_reserve_tokens: int = Field(default=2_000, ge=0)
     output_reserve_tokens: int = Field(default=4_000, ge=0)
+    kafka_bootstrap_servers: str = Field(default="localhost:9092", min_length=1)
+    signals_topic: str = Field(default="incident.signals", min_length=1)
+    consumer_group: str = Field(default="incident-agents", min_length=1)
     llm_model: str | None = None
     """`provider:model` for langchain `init_chat_model`. API keys are read by the provider SDK."""
     agent_run_timeout_seconds: float = Field(default=120.0, gt=0, le=900)
