@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-`incident-simulator/` is implemented. `incident-ingestion/` has its normalization layer: Pydantic schemas and Adapter-pattern adapters for Prometheus Alertmanager and Elasticsearch/Kibana payloads. It also has a transactional outbox (`messaging/`, `repositories/outbox_repository.py`, `core/config.py`): a worker relays PostgreSQL `outbox_events` rows to the Kafka topic `incident.signals`, keyed by `signal_id`, with at-least-once delivery. It also has a service layer (validation, normalization, enrichment, orchestration), `PostgresIncidentRepository` (incident + outbox written in one transaction) and a FastAPI app (`POST /api/v1/ingestion/webhooks/{source}`, `GET /api/v1/incidents[/{id}]`). Dedup is only the deterministic outbox `event_id`: `services/deduplication_service.py` is still an empty scaffold. `incident-agents/` and `eval/` contain only a CLAUDE.md so far. Update this file as code lands; don't leave the TODOs below stale.
+`incident-simulator/` is implemented. `incident-ingestion/` has its normalization layer: Pydantic schemas and Adapter-pattern adapters for Prometheus Alertmanager and Elasticsearch/Kibana payloads. It also has a transactional outbox (`messaging/`, `repositories/outbox_repository.py`, `core/config.py`): a worker relays PostgreSQL `outbox_events` rows to the Kafka topic `incident.signals`, keyed by `signal_id`, with at-least-once delivery. It also has a service layer (validation, normalization, enrichment, orchestration), `PostgresIncidentRepository` (incident + outbox written in one transaction) and a FastAPI app (`POST /api/v1/ingestion/webhooks/{source}`, `GET /api/v1/incidents[/{id}]`). Dedup is only the deterministic outbox `event_id`: `services/deduplication_service.py` is still an empty scaffold. `incident-agents/` has the deterministic platform layer (guardrails, tool gateway and tools, active/durable memory with in-memory stores, context engine) plus the Master/Metrics/Logs/Infrastructure/RCA/Remedy agents, a LangGraph workflow with approval interrupt, executor and recovery verifier, tested only with a scripted fake model. `eval/` contains only a CLAUDE.md so far. Update this file as code lands; don't leave the TODOs below stale.
 
 ## Repository context
 
@@ -26,7 +26,7 @@ Conventions those projects share, which this project should follow unless there'
 Each folder has its own CLAUDE.md with component-specific guidance:
 
 - `incident-ingestion/` — normalizes alert payloads (Prometheus Alertmanager, Elasticsearch/Kibana) into a `CanonicalIncident` via one adapter per source. It also relays outbox events to Kafka. Strict standards are in `incident-ingestion/RULES.md`. Adapters and outbox relay implemented.
-- `incident-agents/` — LLM agents for triage and analysis
+- `incident-agents/` — LLM agents for triage and analysis. Platform layer, agents and workflow implemented (see its CLAUDE.md); real-LLM run and eval TODO.
 - `incident-simulator/` — deterministic metrics and log generator, plus the system context (topology, configs with deliberate misconfigurations, runbooks) that agents reason over. Implemented.
 - `eval/` — evaluation of agent output quality
 - `tests/` — reserved for cross-component tests. Component tests live in `<component>/tests/`.
@@ -36,6 +36,7 @@ Each folder has its own CLAUDE.md with component-specific guidance:
 - Infrastructure: `docker compose up -d` from this folder starts Prometheus (:9090), Alertmanager (:9093), Elasticsearch (:9200), Kibana (:5601), PostgreSQL (:5432, ingestion outbox) and Kafka (:9092, KRaft; same host port as `../transaction_fraud_detection`, so run one at a time). Configs are in `infra/`. Prometheus scrapes the simulator's live mode at `host.docker.internal:9100`, and `infra/prometheus/alert_rules.yml` has one alert per scenario.
 - incident-simulator: see [incident-simulator/CLAUDE.md](incident-simulator/CLAUDE.md) (`python -m simulator --scenario all` for batch, `python -m simulator --live --scenario all` for live, `python -m unittest -v`, run from that folder).
 - incident-ingestion: see [incident-ingestion/CLAUDE.md](incident-ingestion/CLAUDE.md) (`python -m pip install -r requirements-dev.txt`, then `python -m pytest -v`, run from that folder; `python -m messaging.outbox_publisher` runs the outbox relay).
+- incident-agents: see [incident-agents/CLAUDE.md](incident-agents/CLAUDE.md) (`python -m pip install -r requirements-dev.txt`, then `python -m pytest -v`, run from that folder).
 - Other components: TODO.
 
 ## Architecture

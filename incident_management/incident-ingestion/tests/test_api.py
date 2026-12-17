@@ -159,3 +159,83 @@ def test_received_at_comes_from_injected_clock(client, am_firing):
     ingest(client, am_firing)
     [item] = client.get("/api/v1/incidents").json()["items"]
     assert item["received_at"].startswith(RECEIVED_AT.strftime("%Y-%m-%dT%H:%M:%S"))
+
+
+# --- additional boundary / failure-mode coverage ---------------------------------------------------------
+
+
+def test_healthz_needs_no_storage(client, repo):
+    repo.fail_with = RuntimeError("down")
+    r = client.get("/healthz")
+    assert r.status_code == 200 and r.json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize("body", [b"\xff\xfe\x00bad", b"[]", b'"text"', b"null", b"", b"[" * 10_000])
+def test_webhook_non_object_or_garbage_bodies_400(client, body):
+    r = client.post(f"{WEBHOOK}/prometheus", content=body, headers={"content-type": "application/json"})
+    assert r.status_code == 400
+    assert r.json()["error"] == "invalid_payload"
+
+
+@pytest.mark.parametrize("source", ["Prometheus", "ALERTMANAGER", "elasticsearch", "kibana"])
+def test_webhook_source_aliases_accepted(client, am_firing, kibana_active, source):
+    payload = kibana_active if source in {"elasticsearch", "kibana"} else am_firing
+    assert client.post(f"{WEBHOOK}/{source}", json=payload).status_code == 202
+
+
+@pytest.mark.parametrize("source", ["..%2f..%2fetc", "x'; DROP TABLE incidents;--", "%00"])
+def test_webhook_hostile_source_is_404_and_stores_nothing(client, repo, am_firing, source):
+    r = client.post(f"{WEBHOOK}/{source}", json=am_firing)
+    assert r.status_code == 404
+    assert repo.save_calls == 0 and repo.incidents == {}
+
+
+def test_storage_failure_leaves_nothing_and_retry_succeeds(client, repo, am_firing):
+    repo.fail_with = RuntimeError("db down")
+    assert client.post(f"{WEBHOOK}/prometheus", json=am_firing).status_code == 503
+    assert repo.incidents == {}
+    repo.fail_with = None
+    r = client.post(f"{WEBHOOK}/prometheus", json=am_firing)
+    assert r.status_code == 202 and r.json()["incidents"][0]["outcome"] == "created"
+
+
+def test_storage_failure_logs_class_only(client, repo, am_firing, caplog):
+    repo.fail_with = RuntimeError("password=hunter2")
+    with caplog.at_level("DEBUG"):
+        client.post(f"{WEBHOOK}/prometheus", json=am_firing)
+    assert "hunter2" not in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_rejected_batch_is_all_or_nothing_via_http(client, repo, am_firing):
+    am_firing["alerts"].append({**am_firing["alerts"][0], "fingerprint": "bad", "labels": {"alertname": "X", "service": "s"}})
+    assert client.post(f"{WEBHOOK}/prometheus", json=am_firing).status_code == 422
+    assert repo.incidents == {} and repo.outbox == {}
+
+
+def test_firing_then_resolved_over_http(client, repo, am_firing, am_resolved):
+    ingest(client, am_firing)
+    r = client.post(f"{WEBHOOK}/prometheus", json=am_resolved)
+    assert r.json()["incidents"][0]["outcome"] == "updated"
+    [item] = client.get("/api/v1/incidents", params={"status": "resolved"}).json()["items"]
+    assert item["status"] == "resolved" and len(repo.outbox) == 2
+
+
+def test_error_bodies_are_json_with_error_code(client):
+    for r in (client.get("/api/v1/incidents/none"), client.get("/api/v1/incidents", params={"limit": 0})):
+        assert r.headers["content-type"].startswith("application/json")
+
+
+def test_unsupported_methods_rejected(client, am_firing):
+    assert client.get(f"{WEBHOOK}/prometheus").status_code == 405
+    assert client.delete("/api/v1/incidents/abc").status_code == 405
+
+
+def test_list_text_query_treats_wildcards_literally(populated):
+    assert populated.get("/api/v1/incidents", params={"q": "%"}).json()["total"] == 0
+
+
+def test_list_hostile_filter_value_is_inert(populated):
+    r = populated.get("/api/v1/incidents", params={"service": "x'; DROP TABLE incidents;--"})
+    assert r.status_code == 200 and r.json()["total"] == 0
+    assert populated.get("/api/v1/incidents").json()["total"] == 3

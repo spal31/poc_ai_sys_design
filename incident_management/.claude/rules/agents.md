@@ -6,7 +6,7 @@ paths:
 
 # Agent-Specific Rules
 
-`incident-agents/` hosts several cooperating agents (e.g. triage, metrics investigation, log investigation, RCA, remediation proposal). They share one execution contract. General Python rules are in [python-standards.md](python-standards.md) §13 and security rules in [security.md](security.md). This file adds what is specific to agents. Nothing under `incident-agents/` exists yet, so these rules shape the first implementation.
+`incident-agents/` hosts several cooperating agents (e.g. triage, metrics investigation, log investigation, RCA, remediation proposal). They share one execution contract. General Python rules are in [python-standards.md](python-standards.md) §13 and security rules in [security.md](security.md). This file adds what is specific to agents. The deterministic platform layer (guardrails, Tool Gateway, memory, context engine) exists under `incident-agents/`. The LangGraph graph and the LLM agents do not exist yet, so these rules shape them.
 
 ## 1. Execution contract
 
@@ -56,7 +56,7 @@ A finding with no evidence is invalid and rejected by the model.
 - Agents have no direct access to Prometheus, Elasticsearch, files, Redis, Kafka or the network. Every tool call goes through the Tool Gateway. Importing a client library in an agent module is a violation.
 - The gateway owns, per call: argument validation against the tool's schema (security.md rule 4), authorization for the `incident_id` (rule 8), path and host allow-lists (rules 6–7), timeout, output size limits, redaction, and an audit record.
 - Tools are registered with a name, a typed argument model, a typed result model and a declared capability (`read` or `remediate`). Agents receive only the tools their role needs.
-- The gateway doesn't exist yet. It must be built, with tests, before any agent calls a tool.
+- The gateway is `incident-agents/tool_platform/gateway/tool_gateway.py` (`ToolGateway.execute`); its tests are in `incident-agents/tests/unit/tools/`. Every agent tool call must go through it.
 
 ## 4. Evidence and grounding
 
