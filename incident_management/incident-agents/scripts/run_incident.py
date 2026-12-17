@@ -20,6 +20,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from platform_compat import ensure_uuid_utils  # noqa: E402
+
+ensure_uuid_utils()
+
 INCIDENT_ID = "INC-1001"
 SIM_NOW = datetime(2026, 12, 8, 11, 5, tzinfo=UTC)  # just after the sample incident window
 SCENARIOS = {"db-pool-exhaustion": "payment-service", "redis-memory-exhaustion": "payment-service"}
