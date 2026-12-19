@@ -1,0 +1,2 @@
+-r requirements.txt
+-r ../incident-agents/requirements-dev.txt

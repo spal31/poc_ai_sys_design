@@ -71,6 +71,9 @@ class PlatformSettings(BaseModel):
     approval_wait_seconds: int = Field(default=86_400, gt=0, le=604_800)
     """How long a pending approval may wait before a late decision is refused."""
     recovery_max_pool_utilization_percent: float = Field(default=70.0, gt=0, le=100)
+    evaluation_enabled: bool = False
+    """Attach the runtime evaluation sink from `../incident-agents-eval` (scripts only; the workflow itself
+    knows just the `EvaluationSink` protocol). Off: nothing is written."""
     tracing_enabled: bool = False
     """Langfuse tracing. Credentials come from the SDK's own `LANGFUSE_*` variables."""
     tracing_capture_content: bool = False

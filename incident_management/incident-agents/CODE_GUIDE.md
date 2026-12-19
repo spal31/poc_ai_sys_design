@@ -275,7 +275,8 @@ Rules: a remote prompt must keep the `<untrusted_data>` rule, stay under 20000 c
 | File | What it does |
 |---|---|
 | `state.py` | `IncidentWorkflowState` (ids, statuses, small dicts; `task_results` and `errors` use list reducers) and `IncidentStatus` (plain string constants so checkpoints hold JSON-safe values). |
-| `graph.py` | `IncidentWorkflow`: builds and compiles the graph; `run(payload)` (the thread is the incident id; invalid ids are refused and a redelivered incident returns its existing state) and `resume(thread_id, approved, approved_by, plan_hash)` (the hash must echo the one shown in the interrupt). `WorkflowDeps` bundles the platform, model, approval issuer and clock. `ApprovalIssuer` is the protocol the human-approval layer implements. |
+| `evaluation.py` | `EvaluationSink` protocol, evaluation stage names, `stage_for_node` and `emit_stage` (5 s timeout, never raises). The only thing the workflow knows about evaluation; the implementation is in `../incident-agents-eval/`. |
+| `graph.py` | `IncidentWorkflow`: builds and compiles the graph; `run(payload)` (the thread is the incident id; invalid ids are refused and a redelivered incident returns its existing state) and `resume(thread_id, approved, approved_by, plan_hash)` (the hash must echo the one shown in the interrupt). `WorkflowDeps` bundles the platform, model, approval issuer, clock and an optional `evaluation_sink`; `_traced` and `run`/`resume` call `emit_stage` after nodes and at the end of a run. `ApprovalIssuer` is the protocol the human-approval layer implements. |
 
 ### `intake/` — Kafka signals to workflow runs
 
@@ -293,7 +294,7 @@ Turns events that incident-ingestion's outbox relay publishes to `incident.signa
 
 | File | What it does |
 |---|---|
-| `config.py` | `PlatformSettings`, validated, read from `AGENTS_<FIELD>` variables. The only place that reads the environment. Agent-layer fields: `llm_model`, `agent_run_timeout_seconds`, `max_agent_steps`, `max_agent_attempts`, `max_investigation_rounds`, `max_remedy_attempts`, `recovery_max_pool_utilization_percent`, `tracing_enabled`, `tracing_capture_content`, `tracing_environment`, `prompt_source` (`local`/`langfuse`), `prompt_label` (not `latest`), `approval_wait_seconds`, `prompt_cache_ttl_seconds`, `prompt_fetch_timeout_seconds`, `prompt_name_prefix`. Intake fields: `kafka_bootstrap_servers`, `signals_topic`, `consumer_group`. |
+| `config.py` | `PlatformSettings`, validated, read from `AGENTS_<FIELD>` variables. The only place that reads the environment. Agent-layer fields: `llm_model`, `agent_run_timeout_seconds`, `max_agent_steps`, `max_agent_attempts`, `max_investigation_rounds`, `max_remedy_attempts`, `recovery_max_pool_utilization_percent`, `tracing_enabled`, `tracing_capture_content`, `tracing_environment`, `evaluation_enabled`, `prompt_source` (`local`/`langfuse`), `prompt_label` (not `latest`), `approval_wait_seconds`, `prompt_cache_ttl_seconds`, `prompt_fetch_timeout_seconds`, `prompt_name_prefix`. Intake fields: `kafka_bootstrap_servers`, `signals_topic`, `consumer_group`. |
 | `bootstrap.py` | `build_platform(...)` creates and connects every component and returns a `Platform` (which also exposes `metrics`, for the verifier only, `telemetry`, the catalog that intake registers each ingested incident in, `action_policy`, `tracer` and `prompts`). Optional arguments `tracer=`, `prompt_provider=` and `prompt_version=` override what settings would build. The approval service is passed in and is deliberately not part of `Platform`. `seed_runbooks` loads runbooks. |
 
 ## How things flow
@@ -449,9 +450,9 @@ Review-fix regression tests (`tests/unit/workflow/test_review_fixes.py`) cover p
 
 ## Not built yet
 
-- A run with a real LLM, and any evaluation (`eval/` is empty); prompts are untested against a real model.
+- A run with a real LLM, prompts are untested against a real model. Evaluation exists in `../incident-agents-eval/` (see its CODE_GUIDE) but has not been run against a real model either.
 - A PostgreSQL store (durable knowledge, audit, approvals); the other stores, the approval service and the workflow checkpointer are in-memory. Redis exists for active memory only.
-- A live Langfuse run (tracing and prompts are only tested against fakes or the credential-less SDK), Langfuse evaluations and datasets, prompt variables and chat prompts, one trace across the approval pause, a traces tool, an authenticated approval service, and per-execution concurrency limits.
+- A live Langfuse run (tracing and prompts are only tested against fakes or the credential-less SDK), prompt variables and chat prompts, one trace across the approval pause, a traces tool, an authenticated approval service, and per-execution concurrency limits.
 - Kafka intake is built (`intake/`), but it has only run against a fake consumer. It has no real broker test and does not retry a failed message. Its dedupe set is in memory, so after a restart only the workflow's one-run-per-incident check protects against a redelivery. Ingested alerts are investigated against simulator sample data chosen by alert name, not live telemetry. A run paused for approval can only be resumed by code that calls `workflow.resume`, because there is no approval API.
 - Master does not save an orchestration summary; Remedy cannot call `save_remediation_plan` or `request_human_approval` as tools (the workflow does those steps).
 - Verification only models the pool-size config change; restart and scale actions fail closed.

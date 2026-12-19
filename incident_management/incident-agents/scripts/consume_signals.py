@@ -52,6 +52,7 @@ async def main() -> int:
     from intake.processor import SignalProcessor
     from intake.signals import SignalMapper
     from llm.langchain_model import LangChainReasoningModel, build_chat_model
+    from _evaluation import build_evaluation_sink
     from workflow import IncidentWorkflow, WorkflowDeps
 
     settings = PlatformSettings.from_env()
@@ -75,7 +76,8 @@ async def main() -> int:
     )
     await seed_runbooks(platform)
     model = LangChainReasoningModel(build_chat_model(settings.llm_model), platform.tracer)
-    workflow = IncidentWorkflow(WorkflowDeps(platform, model, approvals, clock))
+    sink = build_evaluation_sink(platform, settings)
+    workflow = IncidentWorkflow(WorkflowDeps(platform, model, approvals, clock, evaluation_sink=sink))
     mapper = SignalMapper(
         platform.inventory, simulator_root=settings.simulator_root, environment=settings.environment
     )

@@ -31,6 +31,9 @@ MAX_CHARS = 4000
 
 
 class SpanHandle(Protocol):
+    trace_id: str | None
+    """The Langfuse trace id when tracing is on, else None. Lets evaluation attach scores to the trace."""
+
     def update(
         self,
         *,
@@ -73,6 +76,8 @@ class Tracer(Protocol):
 
 
 class _NoopHandle:
+    trace_id: str | None = None
+
     def update(self, **_: Any) -> None:  # noqa: ANN401
         return None
 
@@ -138,6 +143,8 @@ class _LangfuseHandle:
         self._obs = observation
         self._capture = capture_content
         self.error_expected = False
+        trace_id = getattr(observation, "trace_id", None)
+        self.trace_id: str | None = trace_id if isinstance(trace_id, str) else None
 
     def update(
         self,
@@ -307,6 +314,7 @@ class _RecordingHandle:
     def __init__(self, record: RecordedSpan, capture: bool) -> None:
         self._r, self._capture = record, capture
         self.error_expected = False
+        self.trace_id: str | None = None
 
     def update(self, *, output: Any = None, metadata: dict[str, Any] | None = None,  # noqa: ANN401
                level: str | None = None, status_message: str | None = None,

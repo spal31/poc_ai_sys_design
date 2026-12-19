@@ -1,0 +1,2 @@
+# Evaluation runs against the sibling incident-agents source; install its requirements too.
+-r ../incident-agents/requirements.txt

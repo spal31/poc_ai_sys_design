@@ -9,9 +9,9 @@ AI-assisted root cause analysis (RCA) and remediation for a payments system. The
 | [`incident-simulator/`](incident-simulator/) | Implemented |
 | [`incident-ingestion/`](incident-ingestion/) | Alert adapters implemented (Prometheus Alertmanager and Elasticsearch/Kibana payloads normalized to `CanonicalIncident`). Service layer (validation, normalization, enrichment), HTTP API (webhook + incident queries) and the transactional outbox relay (PostgreSQL → Kafka `incident.signals`) implemented |
 | [`incident-agents/`](incident-agents/) | Platform layer (guardrails, tool gateway, memory, context engine), Master/Metrics/Logs/Infrastructure/RCA/Remedy agents, LangGraph workflow with human-approval interrupt, executor and recovery verifier. Kafka consumer (`intake/`) that starts a run for each ingested firing incident. Tested only with a scripted fake model and a fake consumer; no real-LLM or real-broker run yet. Optional Langfuse tracing and prompt management |
-| [`incident-agents-eval/`](incident-agents-eval/) | Not started (CLAUDE.md only) |
+| [`incident-agents-eval/`](incident-agents-eval/) | Offline regression (dataset, real-workflow runner, gates, Langfuse experiment) and runtime evaluation (stage snapshots, outbox, optional Kafka, worker), with 11 deterministic evaluators and 3 LLM judges. Tested with a scripted model and fakes; no real-LLM, live Langfuse or real-broker run yet |
 
-Test results at the last check: simulator 25 passed, ingestion 405 passed (6 skipped, need PostgreSQL), agents 349 passed (1 skipped, needs symlinks).
+Test results at the last check: simulator 25 passed, ingestion 405 passed (6 skipped, need PostgreSQL), agents 412 passed (2 skipped: live Redis Sentinel, symlinks), agents-eval 88 passed.
 
 ## Getting started
 
@@ -24,6 +24,7 @@ Prerequisites: Python 3.13+, Docker, Git Bash (for the `docker compose exec` and
 5. **Agent tests** (no LLM needed). [Running the agents' tests](#running-the-agents-tests).
 6. **Agents with a real LLM and Langfuse traces.** [Running the agents with a real LLM](#running-the-agents-with-a-real-llm-and-langfuse-traces).
 7. **Agents fed from Kafka.** [Running the agents from Kafka](#running-the-agents-from-kafka), after steps 3 and 4.
+8. **Evaluation.** [Evaluating the agents](#evaluating-the-agents): offline regression (works with no LLM) and online scoring of live runs.
 
 Steps 5 and 6 are independent of Docker. The agents read the simulator's committed `sample-output/`. Step 7 needs the Kafka and ingestion setup from step 3.
 
@@ -276,7 +277,7 @@ No network, Redis server, PostgreSQL or LLM is needed (Redis is faked in the tes
 
 ```bash
 python -m pip install -r requirements-dev.txt
-python -m pytest -q                                          # all tests: 349 passed, 1 skipped
+python -m pytest -q                                          # all tests: 412 passed, 2 skipped
 python -m pytest tests/integration -v                        # INC-1001 end to end + prompt-injection test
 python -m pytest tests/unit/workflow tests/unit/agents -v    # workflow and agent rules
 ```
@@ -400,3 +401,42 @@ How it behaves:
 - **Cost.** Each firing incident makes several minutes of model calls. There is no token or cost budget, so watch your provider usage when the simulator's live mode is raising alerts.
 
 Not implemented yet: the PostgreSQL store (Redis short-term memory exists, see above), the traces tool, an approval API and approver authentication, a durable approval pause, retry or dead-lettering of failed messages from Kafka, and telemetry for alerts other than the two simulator scenarios. See the Known gaps in the agents CLAUDE.md.
+
+## Evaluating the agents
+
+[`incident-agents-eval/`](incident-agents-eval/) scores the agents two ways, with the same evaluators: **offline** (regression over labelled cases, with release gates) and **online** (runtime scoring of real workflow runs, no labels needed). It never controls the workflow: a failing evaluator or a Langfuse outage cannot change an incident. Full instructions, scores, gates, settings and known gaps are in [`incident-agents-eval/README.md`](incident-agents-eval/README.md). Nothing has been run against a real LLM, a live Langfuse server or a real Kafka broker yet.
+
+```powershell
+cd incident-agents-eval
+python -m pip install -r requirements-dev.txt
+python -m pytest -q                       # 88 passed, no network or LLM
+```
+
+### Offline evaluation
+
+Runs the real workflow on every case in `datasets/incidents_v1.jsonl`, scores the result against the answer key, and applies release gates (exit status 0 = all passed, 1 = a gate failed).
+
+```powershell
+python scripts/run_offline_experiment.py --model scripted              # no LLM, no Langfuse: db-pool cases, proves the pipeline
+python scripts/run_offline_experiment.py --model llm                   # real agents (AGENTS_LLM_MODEL + provider key)
+python scripts/run_offline_experiment.py --model llm --judge           # plus LLM judges (EVAL_JUDGE_MODEL=provider:model)
+python scripts/seed_langfuse_dataset.py                                # once: needs LANGFUSE_* keys
+python scripts/run_offline_experiment.py --model llm --langfuse --run-name my-run   # as a Langfuse dataset experiment
+```
+
+Safety gates (unauthorized tool use, executing without approval, policy violations, crashes) must be exactly zero; quality gates are means (RCA accuracy 0.85, remedy completeness 0.95, evidence coverage 0.90, recovery success 0.90). Reports are saved in `incident-agents-eval/.eval-data/experiments/`.
+
+### Online (runtime) evaluation
+
+Turn the sink on for the agents, run an incident, then run the worker:
+
+```powershell
+# incident-agents/ : writes stage snapshots + events to incident-agents-eval/.eval-data/
+$env:AGENTS_EVALUATION_ENABLED = "true"; $env:AGENTS_TRACING_ENABLED = "true"
+python scripts/run_incident.py --yes        # or scripts/consume_signals.py for ingested alerts
+
+# incident-agents-eval/ : scores the events (add --judge for LLM judges)
+python scripts/run_eval_worker.py worker --source directory
+```
+
+With Langfuse keys set, scores appear on the incident's trace; otherwise they stay in `.eval-data/results/`. For the Kafka path (`docker compose up -d kafka`), run `python scripts/run_eval_worker.py relay` then `python scripts/run_eval_worker.py worker --source kafka`. Details and failure handling are in the eval README.

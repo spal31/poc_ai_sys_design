@@ -36,6 +36,7 @@ from llm import ReasoningModel
 from memory import RemediationRecord
 from memory.errors import ConsolidationRefusedError, MemoryStoreError
 from verification import RecoveryVerifier
+from workflow.evaluation import INCIDENT_COMPLETED, EvaluationSink, emit_stage, stage_for_node
 from workflow.state import IncidentStatus, IncidentWorkflowState
 
 State = IncidentWorkflowState
@@ -77,6 +78,8 @@ class WorkflowDeps:
     model: ReasoningModel
     approvals: ApprovalIssuer
     clock: Callable[[], datetime]
+    evaluation_sink: EvaluationSink | None = None
+    """Optional, read-only observer for the evaluation layer. Cannot influence routing or approval."""
 
 
 class IncidentWorkflow:
@@ -93,6 +96,7 @@ class IncidentWorkflow:
         self._verifier = RecoveryVerifier(deps.platform)
         self._checkpointer = checkpointer or InMemorySaver()
         self._tracer = deps.platform.tracer
+        self._evaluation = deps.evaluation_sink
         self.graph = self._build()
 
     # ----- public API -----------------------------------------------------------------
@@ -116,6 +120,7 @@ class IncidentWorkflow:
                 {"incident_payload": incident_payload, "trace_id": trace_id}, self._config(thread)
             )
             self._score(span, result)
+            await self._emit_completed(span, result)
             return result
 
     async def resume(
@@ -133,7 +138,13 @@ class IncidentWorkflow:
                 self._config(thread_id),
             )
             self._score(span, result)
+            await self._emit_completed(span, result)
             return result
+
+    async def _emit_completed(self, span: Any, result: dict[str, Any]) -> None:  # noqa: ANN401
+        """`incident_completed` is emitted once the graph ends, not at the approval pause."""
+        if not result.get("__interrupt__"):
+            await emit_stage(self._evaluation, INCIDENT_COMPLETED, result, langfuse_trace_id=span.trace_id)
 
     def _root_span(self, phase: str, thread: str, trace_id: str | None) -> Any:  # noqa: ANN401
         """One trace per run/resume call; both share the incident id as the Langfuse session."""
@@ -204,6 +215,9 @@ class IncidentWorkflow:
                     span.update(metadata={"outcome": "store_unavailable"}, level="ERROR")
                     return update
                 span.update(metadata={"result": _structure(update)})
+                stage = stage_for_node(name, update)
+                if stage is not None:
+                    await emit_stage(self._evaluation, stage, {**state, **update}, langfuse_trace_id=span.trace_id)
                 return update
 
         return wrapper
