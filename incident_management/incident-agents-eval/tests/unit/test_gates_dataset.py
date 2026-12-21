@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -54,6 +55,16 @@ def test_committed_dataset_matches_the_simulator_ground_truth() -> None:
     """Regenerate with scripts/build_dataset.py if the simulator's ground truth changes."""
     committed = load_cases(EVAL_ROOT / "datasets" / "incidents_v1.jsonl")
     assert committed == build_cases(SIMULATOR_ROOT)
+
+
+def test_each_case_window_matches_its_scenarios_telemetry() -> None:
+    """Regression: one shared window sent the Redis cases to an hour with no Redis telemetry."""
+    for case in load_cases(EVAL_ROOT / "datasets" / "incidents_v1.jsonl"):
+        manifest = json.loads((SIMULATOR_ROOT / "sample-output" / case.scenario / "manifest.json").read_text("utf-8"))
+        timeline = manifest["timeline"]
+        assert case.incident["window_start"] == timeline["start"]
+        assert case.incident["window_end"] == timeline["end"]
+        assert timeline["start"] <= case.incident["started_at"] < timeline["end"]
 
 
 def test_expected_answers_never_reach_the_workflow_input() -> None:

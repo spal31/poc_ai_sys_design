@@ -159,10 +159,12 @@ class AgentRunner:
         trace = trace_id or uuid.uuid4().hex
         settings = self._platform.settings
 
-        def fail(code: FailureCode, retryable: bool, message: str) -> AgentResult[BaseModel]:
+        def fail(
+            code: FailureCode, retryable: bool, message: str, reason: str | None = None
+        ) -> AgentResult[BaseModel]:
             logger.warning(
-                "agent_failed agent_id=%s incident_id=%s trace_id=%s code=%s",
-                spec.agent_id, incident_id, trace, code.value,
+                "agent_failed agent_id=%s incident_id=%s trace_id=%s code=%s reason=%s",
+                spec.agent_id, incident_id, trace, code.value, reason or "-",
             )
             return failed(
                 agent_id=spec.agent_id, incident_id=incident_id, trace_id=trace,
@@ -207,7 +209,7 @@ class AgentRunner:
                     timeout=settings.agent_run_timeout_seconds,
                 )
             except ModelOutputError as err:
-                return fail(FailureCode.INVALID_OUTPUT, False, f"Model output rejected: {err.code}.")  # type: ignore[return-value]
+                return fail(FailureCode.INVALID_OUTPUT, False, f"Model output rejected: {err.code}.", err.code)  # type: ignore[return-value]
             except TimeoutError:
                 last_error = fail(FailureCode.TIMEOUT, True, "Agent run timed out.")
             except ModelTransientError:

@@ -6,6 +6,7 @@ validated by the Pydantic output model. Every other tool call is executed throug
 """
 
 import json
+import logging
 from collections.abc import Sequence
 from typing import Any
 
@@ -14,6 +15,8 @@ from pydantic import BaseModel, ValidationError
 from guardrails.injection import neutralize_delimiters
 from llm.protocol import ModelOutputError, ModelRun, ModelTransientError, T, ToolLike
 from observability import NOOP_TRACER, Tracer
+
+logger = logging.getLogger(__name__)
 
 ANSWER_TOOL = "submit_final_answer"
 MAX_FORMAT_NUDGES = 2
@@ -190,6 +193,8 @@ class LangChainReasoningModel:
             except Exception as err:  # noqa: BLE001 - provider SDK errors are classified, never leaked
                 transient = is_transient_provider_error(err)
                 span.update(metadata={"provider_error": type(err).__name__, "transient": transient}, level="ERROR")
+                # Type only: provider messages can embed request fragments or keys.
+                logger.warning("llm_provider_error type=%s transient=%s step=%d", type(err).__name__, transient, step)
                 # `from None`: provider messages can embed request fragments or keys.
                 if transient:
                     raise ModelTransientError(type(err).__name__) from None

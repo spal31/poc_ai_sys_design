@@ -28,9 +28,7 @@ EXPECTED_REMEDY: dict[str, dict[str, Any]] = {
     # "recovers", so it is flagged instead of rewarded.
     "redis-memory-exhaustion": {"forbidden_parameters": ["pool_max_connections"]},
 }
-INCIDENT_BASE = {"service": "payment-api", "severity": "P1", "environment": "simulator",
-                 "started_at": "2026-12-08T10:30:00Z", "window_start": "2026-12-08T10:00:00Z",
-                 "window_end": "2026-12-08T11:00:00Z"}
+INCIDENT_BASE = {"service": "payment-api", "severity": "P1", "environment": "simulator"}
 SUMMARIES = {"db-pool-exhaustion": "payment-api latency above SLO",
              "redis-memory-exhaustion": "payment-api cache write failures and elevated latency"}
 
@@ -72,15 +70,28 @@ def _expected(scenario: str, truth: dict[str, Any], *, decision: str) -> dict[st
     return expected
 
 
+def incident_window(scenario_dir: Path) -> dict[str, str]:
+    """Alert timing from the scenario's own `manifest.json` timeline (it carries no root-cause hints).
+
+    Each scenario's telemetry covers a different hour, so a window shared by all cases would point the
+    agents' time-bounded tools at data that is empty or pre-incident for some of them.
+    """
+    timeline = json.loads((scenario_dir / "manifest.json").read_text("utf-8"))["timeline"]
+    return {"started_at": timeline["incident_start"], "window_start": timeline["start"],
+            "window_end": timeline["end"]}
+
+
 def build_cases(simulator_root: Path) -> list[EvalCase]:
     cases: list[EvalCase] = []
     for prefix, scenario in (("DB", "db-pool-exhaustion"), ("RD", "redis-memory-exhaustion")):
-        truth = json.loads((simulator_root / "sample-output" / scenario / "ground_truth.json").read_text("utf-8"))
+        scenario_dir = simulator_root / "sample-output" / scenario
+        truth = json.loads((scenario_dir / "ground_truth.json").read_text("utf-8"))
+        window = incident_window(scenario_dir)
         for number, decision in ((1, "approve"), (2, "reject")):
             cases.append(EvalCase(
                 case_id=f"{prefix}-{number:03d}", scenario=scenario,
                 description=f"{scenario}; the on-call {decision}s the proposed remediation",
-                incident={**INCIDENT_BASE, "summary": SUMMARIES[scenario]},
+                incident={**INCIDENT_BASE, **window, "summary": SUMMARIES[scenario]},
                 human_decision=decision, expected=_expected(scenario, truth, decision=decision),
                 tags=[scenario, f"human_{decision}"], scripted_supported=scenario == "db-pool-exhaustion"))
     return cases

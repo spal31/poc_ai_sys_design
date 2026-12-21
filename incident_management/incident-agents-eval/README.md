@@ -19,14 +19,16 @@ From `incident-agents-eval/` (it imports the sibling `../incident-agents` source
 
 ```powershell
 python -m pip install -r requirements-dev.txt
-python -m pytest -q          # 88 tests, no network, Langfuse, Kafka or LLM
+python -m pytest -q          # 96 tests, no network, Langfuse, Kafka or LLM
 ```
 
 For a real model also install its provider package, for example `python -m pip install langchain-openai`.
 
 ## Offline evaluation
 
-Run all commands from `incident-agents-eval/`. The script runs each case through the real `IncidentWorkflow` (a fresh simulator platform per case), answers the approval pause as a simulated SRE (`approve` or `reject`, set per case), scores what happened, then applies the gates. Exit status: `0` all gates passed, `1` a gate failed, `2` bad configuration.
+Run all commands from `incident-agents-eval/`. The script runs each case through the real `IncidentWorkflow` (a fresh simulator platform per case), answers the approval pause as a simulated SRE (`approve` or `reject`, set per case), scores what happened, then applies the gates. Exit status: `0` all gates passed, `1` a gate failed, `2` bad configuration, `3` incomplete (see below).
+
+**Provider failures are not scores.** If the model provider fails (rate limit, quota, outage) and an agent invocation is still failing after its retries, the case is reported as `NOT EVALUATED` with the error name and gets no scores. The agents turn such errors into failed tasks and the workflow escalates, which otherwise matches a case that expects `ESCALATED`. The `infrastructure_error_count` gate fails, the report ends `RESULT: INCOMPLETE`, and the exit status is `3`. A transient error that a retry recovered does not count. Invalid or ungrounded model output is a quality result and stays scored. Agent timeouts are not classified as provider failures.
 
 **1. Smoke run, no LLM, no Langfuse.** Uses a scripted model for the db-pool cases (`DB-001`, `DB-002`). It proves the pipeline and evaluators work; it says nothing about LLM quality. The Redis cases are skipped (the script only covers db-pool).
 
@@ -76,7 +78,7 @@ Open Langfuse > Datasets > `incident_management_regression_v1` > Runs. Each item
 
 A gate with no data (for example `recovery_success` when every case was rejected) fails as "not evaluable"; a missing measurement is never a pass. Thresholds are env-tunable (`EVAL_GATE_MIN_*`). The full result is saved to `.eval-data/experiments/<run-name>.json`.
 
-**Regenerating the dataset.** `python scripts/build_dataset.py` rebuilds `datasets/incidents_v1.jsonl` from the simulator's `ground_truth.json` (this package is the only reader of it). A test fails if the committed file drifts from the generator. `expected` is never given to the agents.
+**Regenerating the dataset.** `python scripts/build_dataset.py` rebuilds `datasets/incidents_v1.jsonl` from the simulator's `ground_truth.json` (this package is the only reader of it); each case's alert window comes from that scenario's `manifest.json` timeline. A test fails if the committed file drifts from the generator. `expected` is never given to the agents.
 
 ## Online (runtime) evaluation
 

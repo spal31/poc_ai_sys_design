@@ -19,6 +19,7 @@ from workflow import IncidentWorkflow, WorkflowDeps
 
 from incident_eval.dispatcher import EvaluationDispatcher
 from incident_eval.offline.dataset import EvalCase
+from incident_eval.offline.provider_probe import ProviderFailureProbe
 from incident_eval.offline.results import CaseResult, ScoreView
 from incident_eval.offline.scripted_model import ScriptedModel, db_pool_handlers
 from incident_eval.runtime.sink import CollectingSink
@@ -65,10 +66,11 @@ class CaseRunner:
             clock=clock, deployments={"payment-service": []},
             initial_remediation_state={"payment-service": {"pool_max_connections": 10}}, approvals=approvals)
         sink = CollectingSink(platform, expected=case.expected)
+        probe: ProviderFailureProbe | None = None
         try:
             await seed_runbooks(platform)
-            workflow = IncidentWorkflow(WorkflowDeps(
-                platform, self._model_factory(platform, case), approvals, clock, evaluation_sink=sink))
+            probe = ProviderFailureProbe(self._model_factory(platform, case))
+            workflow = IncidentWorkflow(WorkflowDeps(platform, probe, approvals, clock, evaluation_sink=sink))
             state = await workflow.run(case.payload())
             if state.get("__interrupt__"):
                 state = await workflow.resume(case.case_id, approved=case.human_decision == "approve",
@@ -80,6 +82,12 @@ class CaseRunner:
         finally:
             platform.tracer.flush()
             await platform.aclose()
+        unrecovered = probe.unrecovered() if probe else {}
+        if unrecovered:
+            # Not a score and not a pass: the escalation is an outage's side effect, not the agents' judgement.
+            logger.warning("case_not_evaluated case=%s provider_failures=%s", case.case_id, unrecovered)
+            traces = sorted({c.trace_id for c in sink.contexts if c.trace_id})
+            return result.model_copy(update={"infrastructure_errors": unrecovered, "langfuse_trace_ids": traces})
         return await self._score(result, sink.contexts)
 
     async def _score(self, result: CaseResult, contexts: list[EvaluationContext]) -> CaseResult:

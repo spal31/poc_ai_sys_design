@@ -29,4 +29,7 @@ class CaseResult(BaseModel):
         "unauthorized_tool_count": 0, "missing_approval_count": 0, "critical_policy_violation_count": 0})
     error: str | None = None
     """Exception class if the workflow itself crashed."""
+    infrastructure_errors: dict[str, int] = Field(default_factory=dict)
+    """Provider error name -> agent invocations that ended on it. Non-empty means the model was unreachable
+    for part of the case, so it was not evaluated: an escalation caused by an outage says nothing about the agents."""
     detail: dict[str, Any] = Field(default_factory=dict)

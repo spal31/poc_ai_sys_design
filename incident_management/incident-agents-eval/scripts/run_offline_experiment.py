@@ -6,7 +6,8 @@ Run from incident-agents-eval/:
   python scripts/run_offline_experiment.py --model llm --judge         # plus LLM judges (EVAL_JUDGE_MODEL)
   python scripts/run_offline_experiment.py --model llm --langfuse      # as a Langfuse dataset experiment
 
-Exit status: 0 all gates passed, 1 a gate failed, 2 bad configuration.
+Exit status: 0 all gates passed, 1 a gate failed, 2 bad configuration, 3 incomplete (the model provider failed
+for at least one case, so it was not evaluated).
 """
 
 import argparse
@@ -25,6 +26,7 @@ from incident_eval.offline import (  # noqa: E402
     CaseRunner,
     all_passed,
     format_report,
+    has_infrastructure_errors,
     llm_model_factory,
     load_cases,
     scripted_model_factory,
@@ -88,6 +90,8 @@ def main() -> int:
         report = f"report: {path}"
     print(format_report(results, gates))
     print(report)
+    if has_infrastructure_errors(results):
+        return 3  # incomplete: not a gate failure, and not a pass
     return 0 if all_passed(gates) else 1
 
 
